@@ -10,7 +10,37 @@ import (
 )
 
 // TestWhereIs runs the real shell function against a checkout full of links.
-func TestWhereIs(t *testing.T) {
+func TestWhereIs(t *testing.T) { checkWhereIs(t) }
+
+// TestWhereIsWithTheReadlinkOfAMac runs the same checks with a readlink that prints what the one of
+// macOS prints: no newline of its own after a target that ends in one, so that "real" and "real\n"
+// look the same unless it is asked for the target alone. A Linux machine would not show the difference.
+func TestWhereIsWithTheReadlinkOfAMac(t *testing.T) {
+	const system = "/usr/bin/readlink"
+	if _, err := os.Stat(system); err != nil {
+		t.Skip("no " + system + " to stand in for")
+	}
+	bin := t.TempDir()
+	used := filepath.Join(bin, "used")
+	script := "#!/bin/bash\n" +
+		": >> '" + used + "'\n" +
+		"nonl=0\n" +
+		"if [ \"$1\" = \"-n\" ]; then nonl=1; shift; fi\n" +
+		"t=$(" + system + " -n \"$1\" && printf x) || exit 1\n" +
+		"t=${t%x}\n" +
+		"printf '%s' \"$t\"\n" +
+		"if [ \"$nonl\" = 0 ]; then case \"$t\" in *$'\\n') ;; *) printf '\\n' ;; esac; fi\n"
+	if err := os.WriteFile(filepath.Join(bin, "readlink"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	checkWhereIs(t)
+	if _, err := os.Stat(used); err != nil {
+		t.Error("the stand-in was not what answered: this test checked the system's readlink instead")
+	}
+}
+
+func checkWhereIs(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "src")
 	outside := filepath.Join(base, "outside")

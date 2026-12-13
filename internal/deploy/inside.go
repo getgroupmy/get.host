@@ -18,6 +18,8 @@ import (
 //
 // Nothing here passes a path through $(…), which would drop a trailing newline: a name that ends in
 // one is unusual, and exactly what somebody would use to make this look at a different file.
+// readlink is asked for the target alone (-n): the newline it adds otherwise is not there on a Mac
+// when the target ends in one itself, so with it the two targets "real" and "real\n" look the same.
 const insideFn = `gh_inside() (
 	cd -P -- "$1" || exit 2
 	root=$PWD
@@ -28,9 +30,8 @@ const insideFn = `gh_inside() (
 		[ -L "$p" ] || break
 		n=$((n+1))
 		[ "$n" -le 20 ] || exit 3
-		t=$(readlink "$p" && printf x) || exit 3
+		t=$(readlink -n "$p" && printf x) || exit 3
 		t=${t%x}
-		t=${t%$'\n'}
 		case "$t" in
 			'') exit 3 ;;
 			/*) p=$t ;;
