@@ -83,27 +83,47 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Docker, the way the installer describes it for Colima
-        timeout-minutes: 25
+      # On a Mac mini these come from Homebrew (README). For Intel Macs Homebrew has no ready-made
+      # packages any more and builds for twenty minutes, so here they come from the projects' releases.
+      - name: Docker in a Colima machine
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -uo pipefail
           sw_vers
           echo "virtual machines possible here: $(sysctl -n kern.hv_support)"
-          brew install colima docker docker-compose docker-buildx
+          dl=$(mktemp -d)
+          gh release download --repo lima-vm/lima --pattern 'lima-[0-9]*-Darwin-x86_64.tar.gz' --dir "$dl"
+          gh release download --repo abiosoft/colima --pattern 'colima-Darwin-x86_64' --dir "$dl"
+          gh release download --repo docker/compose --pattern 'docker-compose-darwin-x86_64' --dir "$dl"
+          gh release download --repo docker/buildx --pattern 'buildx-v*.darwin-amd64' --dir "$dl"
+          static=https://download.docker.com/mac/static/stable/x86_64
+          cli=$(curl -fsSL "$static/" | grep -Eo 'docker-[0-9]+\.[0-9]+\.[0-9]+\.tgz' | sort -u -V | tail -n 1)
+          curl -fsSL "$static/$cli" | tar -xz -C "$dl"
+          ls -l "$dl"
+          sudo tar -xzf "$dl"/lima-*-Darwin-x86_64.tar.gz -C /usr/local
+          sudo install -m 755 "$dl/colima-Darwin-x86_64" /usr/local/bin/colima
+          sudo install -m 755 "$dl/docker/docker" /usr/local/bin/docker
           mkdir -p ~/.docker/cli-plugins
-          ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose
-          ln -sfn "$(brew --prefix)/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
-          colima start --cpu 3 --memory 6
-          docker info
+          install -m 755 "$dl/docker-compose-darwin-x86_64" ~/.docker/cli-plugins/docker-compose
+          install -m 755 "$dl"/buildx-v*.darwin-amd64 ~/.docker/cli-plugins/docker-buildx
+          colima start --vm-type vz --cpu 3 --memory 6
+          docker version
+          docker compose version
+          docker buildx version
       - name: Install as a launchd agent
         run: ./scripts/install-macos.sh
       - name: End-to-end check
+        timeout-minutes: 20
         env:
           GETHOST_EMAIL: ci@example.com
           GETHOST_PASSWORD: only-for-this-runner
         run: python3 scripts/smoke-test.py --setup
-      - name: What GET.host logged
+      - name: What GET.host, Docker and Colima say
         if: always()
         run: |
           tail -n 200 ~/.gethost/logs/gethost.log || true
           docker ps -a || true
           colima status || true
+          tail -n 40 ~/.colima/_lima/colima/ha.stderr.log || true

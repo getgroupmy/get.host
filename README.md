@@ -152,13 +152,13 @@ once from the server's page (**Start proxy**); apps on that server are unreachab
 
 ## Checking an installation
 
-`scripts/smoke-test.py` tries a running GET.host end to end, on the machine it runs on. It starts the proxy,
-deploys an application from an image (and redeploys it while requests keep coming), builds one from a git
-repository it makes itself (with a rollback, and a link that leads out of the repository, which has to be
-refused), backs up and restores a PostgreSQL database and deploys a compose service. It checks that each
-answers at its address and removes everything again; all of it lives in a project of its own,
-`gethost-smoke-test`. It needs Python 3.9 or newer (the Xcode command line tools bring one along) and takes
-a few minutes, most of them for pulling images.
+`scripts/smoke-test.py` tries a running GET.host end to end, on the machine it runs on. It starts the proxy
+if it is not running (a running one is left as it is), deploys an application from an image (and redeploys
+it while requests keep coming), builds one from a git repository it makes itself (with a rollback, and a
+link that leads out of the repository, which has to be refused), backs up and restores a PostgreSQL
+database and deploys a compose service. It checks that each answers at its address and removes everything
+again; all of it lives in a project of its own, `gethost-smoke-test`. It needs Python 3.9 or newer (the
+Xcode command line tools bring one along) and takes a few minutes, most of them for pulling images.
 
 ```bash
 GETHOST_EMAIL=you@example.com GETHOST_PASSWORD='your password' python3 scripts/smoke-test.py
