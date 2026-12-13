@@ -148,6 +148,10 @@ if ! launchctl bootstrap "$DOMAIN" "$PLIST"; then
 fi
 
 IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo localhost)"
+# GET.host, Docker and everything deployed start with this user's login session. After a restart of
+# the Mac that takes a login: by a person, or by macOS itself where automatic login is set.
+AUTO_LOGIN="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
+FILEVAULT="$(fdesetup status 2>/dev/null || true)"
 started=""
 for _ in $(seq 1 30); do
   if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/healthz" 2>/dev/null; then started=1; break; fi
@@ -165,8 +169,19 @@ echo "    Data:        $PREFIX"
 echo
 echo "Recommended for an always-on Mac mini:"
 echo "  • Keep it awake:            sudo pmset -a sleep 0 disksleep 0 autorestart 1 womp 1"
-echo "  • Log in automatically:     System Settings → Users & Groups → Automatically log in as…"
-echo "    (launchd agents and OrbStack/Docker Desktop start with your login session)"
+if [ "$AUTO_LOGIN" = "$(id -un)" ]; then
+  echo "  • Logs in automatically:    yes, as $AUTO_LOGIN: after a restart, GET.host starts by itself"
+else
+  echo "  • Log in automatically:     System Settings → Users & Groups → Automatically log in as…"
+  echo "    Until then, nothing starts after a restart of this Mac before $(id -un) logs in: launchd"
+  echo "    agents and OrbStack/Docker Desktop start with the login session."
+  case "$FILEVAULT" in
+    *"FileVault is On"*)
+      echo "    FileVault is on, and macOS offers automatic login only while it is off (System Settings →"
+      echo "    Privacy & Security → FileVault). Without FileVault the disk is not encrypted: decide which"
+      echo "    matters more here, or keep it and log in once after each restart." ;;
+  esac
+fi
 echo "  • Start Docker at login:    OrbStack/Docker Desktop → Settings → Start at login"
 echo "  • Give this Mac a fixed address in your router (DHCP reservation): generated app addresses contain $IP"
 echo "  • If the macOS firewall asks whether gethost may accept incoming connections: allow it"

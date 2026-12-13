@@ -255,6 +255,31 @@ class Run:
             time.sleep(1)
         if not check("it answers on port %d, with 404 for a name nobody has" % self.http_port, status == 404, (status, body)):
             raise Stop("the proxy cannot be reached on port %d" % self.http_port)
+        self.way_back(settings.get("instance_domain") or "")
+
+    def way_back(self, dashboard_domain):
+        """From a container to this machine: the proxy goes this way for a dashboard domain, and an
+        application for what runs on the machine itself (a local Ollama, say). On a Mac that is the
+        way out of Docker's virtual machine."""
+        port = urllib.parse.urlparse(self.args.url).port
+        if not self.docker or not port or self.proxy_host not in ("localhost", "127.0.0.1", "::1"):
+            return
+        name = "a container reaches this machine (host.docker.internal:%d)" % port
+        code, out = 1, ""
+        for _ in range(3):
+            code, out = run([self.docker, "exec", "gethost-proxy", "wget", "-q", "-T", "5", "-O", "-",
+                             "http://host.docker.internal:%d/healthz" % port], timeout=30)
+            if code == 0 and out == "ok":
+                break
+            time.sleep(1)
+        if code == 0 and out == "ok":
+            check(name, True)
+        elif dashboard_domain:
+            check(name, False, "the dashboard's address %s goes this way: %s" % (dashboard_domain, tail(out, 3)))
+        else:
+            note("no container reaches this machine at host.docker.internal:%d (%s): a dashboard domain would not "
+                 "answer, nor could an application call something that runs on this machine. A firewall on the "
+                 "machine can be the reason" % (port, tail(out, 2) or "no answer"))
 
     def image_app(self):
         say("== An application from an image")

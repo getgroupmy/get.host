@@ -36,8 +36,20 @@ launchctl print "$DOMAIN" >/dev/null 2>&1 || fail "this runner has no login sess
 [ ! -e "$PLIST" ] || fail "GET.host is installed on this runner already"
 
 step "Install (there is no Docker here: the installer asks whether to go on)"
-printf 'y\n' | GETHOST_HOME="$DATA" GETHOST_PORT="$PORT" ./scripts/install-macos.sh || fail "the installer failed"
+printf 'y\n' | GETHOST_HOME="$DATA" GETHOST_PORT="$PORT" ./scripts/install-macos.sh > "$RUNNER_TEMP/install.out" 2>&1 || {
+  cat "$RUNNER_TEMP/install.out"
+  fail "the installer failed"
+}
+cat "$RUNNER_TEMP/install.out"
 answers || fail "the dashboard does not answer after the installer said it was done"
+# what the installer says about a restart of the Mac is what this Mac reports
+auto="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true)"
+echo "automatic login on this Mac: ${auto:-none}; $(fdesetup status 2>&1 | head -n 1)"
+if [ "$auto" = "$(id -un)" ]; then
+  grep -q "Logs in automatically:    yes, as $auto" "$RUNNER_TEMP/install.out" || fail "this Mac logs in as $auto by itself, and the installer does not say so"
+else
+  grep -q "nothing starts after a restart of this Mac before $(id -un) logs in" "$RUNNER_TEMP/install.out" || fail "this Mac does not log in as $(id -un) by itself, and the installer does not say so"
+fi
 [ "$(stat -f '%Lp' "$DATA")" = 700 ] || fail "the data folder is open to others: mode $(stat -f '%Lp' "$DATA")"
 [ -f "$DATA/gethost.db" ] || fail "no database in the data folder"
 first_pid="$(agent_pid)"

@@ -110,12 +110,12 @@ in Colima's configuration first; **Start proxy** notices when the folder does no
 | Setting | How |
 |---|---|
 | Never sleep, restart after power loss | `sudo pmset -a sleep 0 disksleep 0 autorestart 1 womp 1` |
-| Start after reboot | System Settings → Users & Groups → *Automatically log in*. The launchd agent and OrbStack start with your session. |
+| Start after reboot | System Settings → Users & Groups → *Automatically log in*. The launchd agent and OrbStack start with your session: until someone logs in, nothing runs. macOS offers automatic login only while **FileVault** is off, and a new Mac often has it on (*Privacy & Security → FileVault*). Turning it off leaves the disk unencrypted, so decide which matters more for this Mac; with FileVault on, log in once after every restart. The installer says which of the two this Mac does. |
 | A fixed address | Give the Mac a fixed address in your router (DHCP reservation). Generated app addresses contain it. |
 | Public domains with HTTPS | Forward ports 80 and 443 on your router to the Mac and point DNS at your public IP. Then give apps `https://` domains: certificates come from Let's Encrypt. |
 | Behind a tunnel | A tunnel that provides HTTPS itself (e.g. Cloudflare Tunnel) points at `http://localhost:80`. Write the app's domain with `http://` in GET.host: the tunnel adds the HTTPS, and an `https://` domain would redirect in a loop. The app is told that requests arrive over plain HTTP, which a few apps object to. |
 | Wildcard domains | Point `*.apps.example.com` at the Mac and set *Settings → Wildcard domain*. New apps get `name.apps.example.com`. |
-| Dashboard on a domain | *Settings → Dashboard domain* (e.g. `https://deploy.example.com`), then restart the proxy. `http://localhost:8000` keeps working whatever is set there. |
+| Dashboard on a domain | *Settings → Dashboard domain* (e.g. `https://deploy.example.com`), then restart the proxy. `http://localhost:8000` keeps working whatever is set there. The proxy reaches the dashboard at `host.docker.internal`; the [check of an installation](#checking-an-installation) says whether a container gets there. |
 | Local LLMs | `brew install ollama && ollama serve`, then deploy the **Open WebUI** service. It reaches Ollama at `host.docker.internal:11434`. |
 
 The M4 Pro builds native **arm64** images. If you deploy those images to an x86 server, set the app's
