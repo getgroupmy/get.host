@@ -159,11 +159,32 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
-		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		if trustworthyOrigin(r) {
+			// browsers honour it only there; anywhere else they ignore it and say so in the console
+			w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "+
 			"connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		h.ServeHTTP(w, r)
 	})
+}
+
+// trustworthyOrigin reports whether the browser treats the address the request was made to as a
+// secure context: HTTPS, or this machine itself.
+func trustworthyOrigin(r *http.Request) bool {
+	if secureRequest(r) {
+		return true
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func logRequests(h http.Handler) http.Handler {
@@ -258,6 +279,9 @@ func fail(w http.ResponseWriter, err error) {
 		writeErr(w, 413, "request body too large")
 	case errors.Is(err, io.EOF):
 		writeErr(w, 400, "the request has no JSON body")
+	case store.IsFailure(err):
+		log.Printf("database error: %v", err)
+		writeErr(w, 500, "GET.host could not read or write its database — see its log")
 	default:
 		writeErr(w, 400, err.Error())
 	}
@@ -359,6 +383,15 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 		s.f.Flush()
 	}
 	return n, err
+}
+
+// patient takes output whether or not anybody still reads it, so that the command producing it is
+// not cut off when its listener leaves.
+type patient struct{ w io.Writer }
+
+func (p patient) Write(b []byte) (int, error) {
+	p.w.Write(b)
+	return len(b), nil
 }
 
 func newStream(w http.ResponseWriter) *streamWriter {

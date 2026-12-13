@@ -55,13 +55,20 @@ func zeroCommit(sha string) bool {
 	return sha == "" || strings.Trim(sha, "0") == ""
 }
 
-// watchedRef reports whether a pushed ref is the branch (or tag) the application deploys.
+// watchedRef reports whether a pushed ref is the branch (or tag) the application deploys. The
+// application names it as "main" or "v1.2", or in full as "refs/tags/v1.2".
 func watchedRef(ref, branch string) bool {
+	if strings.HasPrefix(branch, "refs/") {
+		return ref == branch
+	}
 	return ref == "refs/heads/"+branch || ref == "refs/tags/"+branch
 }
 
-// pushed starts a deployment for a push event, if the application wants one.
-func (s *Server) pushed(w http.ResponseWriter, res *store.Resource, c *docker.AppConfig, source, ref, commit string) {
+// pushed starts a deployment for a push event, if the application wants one. What is deployed is
+// what the branch points to when the deployment runs, not the commit the event names: events can
+// arrive out of order or be delivered again much later, and neither may put an older commit back
+// into production.
+func (s *Server) pushed(w http.ResponseWriter, res *store.Resource, c *docker.AppConfig, source, ref string) {
 	if !c.AutoDeploy {
 		message(w, 200, "automatic deployment is switched off for this application")
 		return
@@ -74,10 +81,7 @@ func (s *Server) pushed(w http.ResponseWriter, res *store.Resource, c *docker.Ap
 		message(w, 200, "ignored: push to "+ref+", this application deploys "+c.Branch)
 		return
 	}
-	if !reCommit.MatchString(commit) || zeroCommit(commit) {
-		commit = "" // deploy whatever the branch points to
-	}
-	s.enqueueFromHook(w, res, source, commit)
+	s.enqueueFromHook(w, res, source, "")
 }
 
 func (s *Server) enqueueFromHook(w http.ResponseWriter, res *store.Resource, source, commit string) {
@@ -144,7 +148,7 @@ func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) {
 		message(w, 200, "ignored: the branch was deleted")
 		return
 	}
-	s.pushed(w, res, c, "github push", p.Ref, p.After)
+	s.pushed(w, res, c, "github push", p.Ref)
 }
 
 // gitlabWebhook takes push events from GitLab, which sends the secret itself in a header.
@@ -164,9 +168,8 @@ func (s *Server) gitlabWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p struct {
-		Ref         string `json:"ref"`
-		After       string `json:"after"`
-		CheckoutSHA string `json:"checkout_sha"`
+		Ref   string `json:"ref"`
+		After string `json:"after"`
 	}
 	if err := json.Unmarshal(body, &p); err != nil {
 		writeErr(w, 400, "invalid JSON payload")
@@ -176,11 +179,7 @@ func (s *Server) gitlabWebhook(w http.ResponseWriter, r *http.Request) {
 		message(w, 200, "ignored: the branch was deleted")
 		return
 	}
-	commit := p.CheckoutSHA
-	if commit == "" {
-		commit = p.After
-	}
-	s.pushed(w, res, c, "gitlab push", p.Ref, commit)
+	s.pushed(w, res, c, "gitlab push", p.Ref)
 }
 
 // genericWebhook deploys on request: for CI jobs and git hosts without a format of their own.

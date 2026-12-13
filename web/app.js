@@ -108,6 +108,7 @@ function guard(fn) {
 function busy(btn, fn) {
   return guard(async (ev) => {
     const b = btn || (ev && ev.currentTarget);
+    if (b && b.disabled) return; // already under way: a second Enter while the first request is out
     if (b) b.disabled = true;
     try { await fn(ev); } finally { if (b) b.disabled = false; }
   });
@@ -129,7 +130,7 @@ function modal(title, body, opts = {}) {
   bg.addEventListener('mousedown', (e) => { if (e.target === bg) dismiss(); });
   bg.closeModal = close;
   document.addEventListener('keydown', onKey);
-  document.add(body, bg);
+  attach(document.body, bg);
   // forms start in their first field; a question starts on its answer — the safe one if the other destroys something
   const first = box.querySelector('input, textarea, select') || row.querySelector('button.primary') || row.querySelector('button');
   if (first) first.focus();
@@ -207,7 +208,7 @@ async function copyText(text) {
   } catch (e) { /* try the old way */ }
   const ta = h('textarea', { style: 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0', readonly: true });
   ta.value = text;
-  document.add(body, ta);
+  attach(document.body, ta);
   ta.select();
   let done = false;
   try { done = document.execCommand('copy'); } catch (e) { done = false; }
@@ -363,21 +364,27 @@ async function dashboardPage(nav) {
         h('div', { class: 'card flush' },
           h('div', { style: 'padding:16px 16px 4px' }, h('h2', null, 'Servers')),
           h('table', null, h('tbody', null, data.servers.map((s) =>
-            h('tr', { class: 'click', onclick: () => { location.hash = '#/servers/' + s.uuid; } },
-              h('td', null, h('b', null, s.name), h('div', { class: 'muted small' }, s.is_local ? 'This machine' : s.user + '@' + s.host)),
+            h('tr', { class: 'click', onclick: rowOpen('#/servers/' + s.uuid) },
+              h('td', null, h('a', { class: 'rowlink', href: '#/servers/' + s.uuid }, h('b', null, s.name)), h('div', { class: 'muted small' }, s.is_local ? 'This machine' : s.user + '@' + s.host)),
               h('td', null, badge(s.status)),
               h('td', { class: 'muted small' }, 'proxy ', s.proxy_status)))))),
         h('div', { class: 'card flush' },
           h('div', { style: 'padding:16px 16px 4px' }, h('h2', null, 'Recent deployments')),
           recent.length === 0 ? h('div', { class: 'empty', style: 'margin:0 16px 16px' }, h('p', null, 'No deployments yet.'), h('a', { class: 'btn', href: '#/projects' }, 'Go to projects')) :
             h('table', null, h('tbody', null, recent.map((d) =>
-              h('tr', { class: 'click', onclick: () => { location.hash = '#/d/' + d.uuid; } },
-                h('td', null, h('b', null, d.resource_name || 'deleted'), h('div', { class: 'muted small' }, (d.commit_message || d.trigger || '').slice(0, 80))),
+              h('tr', { class: 'click', onclick: rowOpen('#/d/' + d.uuid) },
+                h('td', null, h('a', { class: 'rowlink', href: '#/d/' + d.uuid }, h('b', null, d.resource_name || 'deleted')), h('div', { class: 'muted small' }, (d.commit_message || d.trigger || '').slice(0, 80))),
                 h('td', null, badge(d.status)),
                 h('td', { class: 'muted small right' }, ago(d.created_at)))))))));
   };
   render(await api('GET', '/api/overview'));
   nav.poll(async () => render(await api('GET', '/api/overview')), 10000);
+}
+
+// A table row that opens a page. The link inside the row is what the keyboard, the context menu and
+// "open in a new tab" use; a click anywhere else on the row leads to the same page.
+function rowOpen(hash) {
+  return (e) => { if (!e.target.closest('a, button')) location.hash = hash; };
 }
 
 function stat(n, label, href) {
@@ -500,7 +507,7 @@ async function newResourcePage(nav, envUUID) {
     ['image', 'Docker image', 'Run any image, e.g. ghcr.io/org/app:latest.'],
     ['compose', 'Docker Compose', 'Deploy a docker-compose.yml from a Git repository.'],
     ['database', 'Database', 'PostgreSQL, MySQL, MariaDB, MongoDB, Redis or Valkey with backups.'],
-    ['service', 'One-click service', 'Uptime Kuma, n8n, Open WebUI, Gitea, Ghost and more.'],
+    ['service', 'One-click service', 'Uptime Kuma, n8n, Open WebUI, Gitea, Ghost and more — or your own compose file.'],
   ];
   const tiles = h('div', { class: 'choices' });
   const pick = (k) => {
@@ -572,15 +579,36 @@ async function newResourcePage(nav, envUUID) {
         field('Public port (optional)', pub, 'Publish on the host, e.g. 5432, to connect from your laptop. Anyone who can reach that port can try to log in.')),
       h('p', { class: 'hint' }, 'Credentials are generated automatically. Daily backups are enabled by default.'), btn);
     } else if (k === 'service') {
+      const OWN = ':own'; // not a template: a compose file typed or pasted here
       let tpl = null;
       const grid = h('div', { class: 'choices' });
       const domain = h('input', { placeholder: 'status.example.com — leave empty to generate one', spellcheck: 'false' });
       const btn = h('button', { class: 'primary', disabled: true }, 'Create & deploy');
-      templates.forEach((t) => attach(grid, h('button', { class: 'choice', 'data-t': t.id, onclick: () => {
-        tpl = t.id; btn.disabled = false; grid.querySelectorAll('.choice').forEach((c) => c.classList.toggle('on', c.dataset.t === tpl));
-      } }, h('span', { class: 'cat' }, t.category), h('b', null, t.name), h('small', null, t.description))));
-      btn.addEventListener('click', busy(btn, () => create({ kind: 'service', template: tpl, generate_domain: true, deploy: true, config: { domains: lines(domain.value) } })));
-      attach(form, h('h2', null, '2. Pick a service'), grid, h('div', { style: 'margin-top:16px' }, field('Domain', domain, DOMAIN_HINT)), btn);
+      const name = h('input', { placeholder: 'my-stack', maxlength: 100 });
+      const compose = h('textarea', { rows: 14, spellcheck: 'false', placeholder: 'services:\n  web:\n    image: nginx:alpine\n' });
+      const svc = h('input', { placeholder: 'web', spellcheck: 'false' });
+      const port = h('input', { type: 'number', min: 1, max: 65535, placeholder: '80' });
+      const own = h('div', { class: 'hidden', style: 'margin-top:16px' },
+        field('Name', name),
+        field('docker-compose.yml', compose, 'Placeholders: ${GH_URL}, ${GH_HOST}, ${GH_PASSWORD_NAME}, ${GH_USER_NAME}, ${GH_SECRET_NAME}. Whatever a compose file can do on the server, this one can.'),
+        h('div', { class: 'fields' },
+          field('Exposed service', svc, 'The service that gets the domain. Leave empty if nothing is reached from outside.'),
+          field('Port', port, 'The port that service listens on inside its container.')));
+      const choose = (id) => {
+        tpl = id; btn.disabled = false;
+        grid.querySelectorAll('.choice').forEach((c) => c.classList.toggle('on', c.dataset.t === tpl));
+        own.classList.toggle('hidden', id !== OWN);
+        if (id === OWN) name.focus();
+      };
+      templates.forEach((t) => attach(grid, h('button', { class: 'choice', 'data-t': t.id, onclick: () => choose(t.id) },
+        h('span', { class: 'cat' }, t.category), h('b', null, t.name), h('small', null, t.description))));
+      attach(grid, h('button', { class: 'choice', 'data-t': OWN, onclick: () => choose(OWN) },
+        h('span', { class: 'cat' }, 'Custom'), h('b', null, 'Your own compose file'), h('small', null, 'Paste a docker-compose.yml and deploy it.')));
+      btn.addEventListener('click', busy(btn, () => create(tpl === OWN
+        ? { kind: 'service', name: name.value.trim(), generate_domain: true, deploy: true,
+          config: { compose: compose.value, main_service: svc.value.trim(), port: +port.value || 0, domains: lines(domain.value) } }
+        : { kind: 'service', template: tpl, generate_domain: true, deploy: true, config: { domains: lines(domain.value) } })));
+      attach(form, h('h2', null, '2. Pick a service'), grid, own, h('div', { style: 'margin-top:16px' }, field('Domain', domain, DOMAIN_HINT)), btn);
     }
   }
 }
@@ -686,8 +714,8 @@ function deploymentTable(r, deps, withRollback) {
   const canRollBack = (d) => d.status === 'success' && (compose ? !!d.commit_sha : !!d.image);
   return h('div', { class: 'card flush' }, h('table', null,
     h('thead', null, h('tr', null, h('th', null, 'Status'), h('th', null, 'Version'), h('th', null, 'Trigger'), h('th', null, 'Duration'), h('th', null, 'When'), withRollback ? h('th', null, '') : null)),
-    h('tbody', null, deps.map((d) => h('tr', { class: 'click', onclick: () => { location.hash = '#/d/' + d.uuid; } },
-      h('td', null, badge(d.status)),
+    h('tbody', null, deps.map((d) => h('tr', { class: 'click', onclick: rowOpen('#/d/' + d.uuid) },
+      h('td', null, h('a', { class: 'rowlink', href: '#/d/' + d.uuid, title: 'Open the log of this deployment' }, badge(d.status))),
       h('td', null, h('span', { class: 'mono' }, (d.commit_sha || '').slice(0, 7) || '—'), ' ', h('span', { class: 'muted' }, (d.commit_message || '').slice(0, 60))),
       h('td', { class: 'muted small' }, d.trigger),
       h('td', { class: 'muted small' }, duration(d)),
@@ -735,17 +763,25 @@ async function tabLogs(r, body, nav) {
 
 // ---- environment variables
 
-// parseDotenv reads KEY=value lines. A value may be quoted — 'literally' or "with \n escapes" —
-// and a quoted value may span several lines. Lines that are not assignments are skipped.
+// parseDotenv reads KEY=value lines and returns { vars, skipped }. A value may be quoted —
+// 'literally' or "with \n escapes" — and a quoted value may span several lines. An unquoted value
+// ends where a comment starts (white space, then #). skipped holds the lines that are neither
+// assignments nor comments, so that nothing is dropped without a word.
 function parseDotenv(text) {
   const src = text.replace(/\r\n?/g, '\n');
-  const out = [];
+  const vars = [];
+  const skipped = [];
   let i = 0;
   while (i < src.length) {
     let lineEnd = src.indexOf('\n', i);
     if (lineEnd === -1) lineEnd = src.length;
-    const m = src.slice(i, lineEnd).match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=[ \t]*/);
-    if (!m) { i = lineEnd + 1; continue; }
+    const line = src.slice(i, lineEnd);
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=[ \t]*/);
+    if (!m) {
+      if (line.trim() && !/^\s*#/.test(line)) skipped.push(line.trim());
+      i = lineEnd + 1;
+      continue;
+    }
     const start = i + m[0].length;
     const quote = src[start];
     if (quote === '"' || quote === "'") {
@@ -756,7 +792,8 @@ function parseDotenv(text) {
         const ch = src[j];
         if (quote === '"' && ch === '\\' && j + 1 < src.length) {
           const next = src[j + 1];
-          value += next === 'n' ? '\n' : next === 'r' ? '\r' : next === 't' ? '\t' : next;
+          // an escape that is none (\d, C:\data) keeps its backslash
+          value += next === 'n' ? '\n' : next === 'r' ? '\r' : next === 't' ? '\t' : next === '"' || next === '\\' ? next : ch + next;
           j += 2;
           continue;
         }
@@ -765,23 +802,24 @@ function parseDotenv(text) {
         j++;
       }
       if (closed) {
-        out.push({ key: m[1], value });
+        vars.push({ key: m[1], value });
         const e = src.indexOf('\n', j);
         i = e === -1 ? src.length : e + 1;
         continue;
       }
       // no closing quote: the rest of the line is the value, quote included
     }
-    out.push({ key: m[1], value: src.slice(start, lineEnd).trim() });
+    vars.push({ key: m[1], value: src.slice(start, lineEnd).replace(/\s+#.*$/, '').trim() });
     i = lineEnd + 1;
   }
-  return out;
+  return { vars, skipped };
 }
 
 function formatDotenv(vars) {
   return vars.map((v) => {
     const val = v.value || '';
-    const plain = !/[\n\r]/.test(val) && val === val.trim() && !/^["']/.test(val);
+    // quoted whenever reading it back plainly would give something else
+    const plain = !/[\n\r]/.test(val) && val === val.trim() && !/^["']/.test(val) && !/\s#/.test(val);
     if (plain) return v.key + '=' + val;
     return v.key + '="' + val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r') + '"';
   }).join('\n');
@@ -854,15 +892,28 @@ async function tabEnv(r, body, nav) {
   const bulk = h('textarea', { placeholder: 'KEY=value\nOTHER_KEY="a value\\nwith two lines"', class: 'hidden mono', rows: 12, spellcheck: 'false' });
   const toggle = h('button', null, 'Edit as .env');
   let before = {};
+  // toRows turns the text into rows — unless a line of it is not understood: then it says which.
   const toRows = () => {
+    const parsed = parseDotenv(bulk.value);
+    if (parsed.skipped.length) {
+      const more = parsed.skipped.length > 1 ? ` (and ${parsed.skipped.length - 1} more)` : '';
+      toast(`Not a NAME=value line: “${parsed.skipped[0].slice(0, 60)}”${more}. Names consist of letters, digits and _ and do not start with a digit; comments start with #.`, true);
+      return false;
+    }
     list.replaceChildren();
     const seen = {};
-    parseDotenv(bulk.value).forEach((v) => { seen[v.key] = v.value; }); // as in a shell, the last assignment wins
+    parsed.vars.forEach((v) => { seen[v.key] = v.value; }); // as in a shell, the last assignment wins
     Object.entries(seen).forEach(([k, value]) => {
       const old = before[k];
       addRow({ key: k, value, is_build: old ? old.is_build : false, is_secret: old ? old.is_secret : looksSecret(k) });
     });
     if (!list.children.length) addRow({});
+    return true;
+  };
+  const showList = () => {
+    if (!toRows()) return false;
+    bulk.classList.add('hidden'); list.classList.remove('hidden'); add.classList.remove('hidden'); toggle.textContent = 'Edit as .env';
+    return true;
   };
   toggle.addEventListener('click', () => {
     if (bulk.classList.contains('hidden')) {
@@ -872,14 +923,13 @@ async function tabEnv(r, body, nav) {
       bulk.value = formatDotenv(current);
       bulk.classList.remove('hidden'); list.classList.add('hidden'); add.classList.add('hidden'); toggle.textContent = 'Back to the list';
     } else {
-      toRows();
-      bulk.classList.add('hidden'); list.classList.remove('hidden'); add.classList.remove('hidden'); toggle.textContent = 'Edit as .env';
+      showList();
     }
   });
   const add = h('button', { onclick: () => addRow({}, true) }, '+ Add variable');
   const save = h('button', { class: 'primary' }, 'Save variables');
   save.addEventListener('click', busy(save, async () => {
-    if (!bulk.classList.contains('hidden')) toggle.click();
+    if (!bulk.classList.contains('hidden') && !showList()) return;
     await api('PUT', `/api/resources/${r.uuid}/env`, rows().filter((x) => x.key));
     toast('Saved — deploy to apply');
   }));
@@ -1136,8 +1186,8 @@ async function serversPage(nav) {
   attach(main, table);
   const render = (servers) => put(table, h('table', null,
     h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Address'), h('th', null, 'Status'), h('th', null, 'Docker'), h('th', null, 'Proxy'))),
-    h('tbody', null, servers.map((s) => h('tr', { class: 'click', onclick: () => { location.hash = '#/servers/' + s.uuid; } },
-      h('td', null, h('b', null, s.name), s.description ? h('div', { class: 'muted small' }, s.description) : null),
+    h('tbody', null, servers.map((s) => h('tr', { class: 'click', onclick: rowOpen('#/servers/' + s.uuid) },
+      h('td', null, h('a', { class: 'rowlink', href: '#/servers/' + s.uuid }, h('b', null, s.name)), s.description ? h('div', { class: 'muted small' }, s.description) : null),
       h('td', { class: 'mono' }, s.is_local ? 'this machine' : `${s.user}@${s.host}:${s.port}`),
       h('td', null, badge(s.status)),
       h('td', { class: 'muted' }, s.docker_version || '—'),

@@ -193,7 +193,12 @@ func (r *run) application(ctx context.Context) error {
 			return err
 		}
 		ctxDir := path.Join(src, strings.Trim(cfg.BaseDir, "/"))
-		if r.quiet(ctx, "test -d "+q(ctxDir), nil) != nil {
+		switch where, err := r.whereIs(ctx, src, ctxDir); {
+		case err != nil:
+			return err
+		case where == pathOutside:
+			return fmt.Errorf("base directory %s is a symbolic link that leads out of the repository", cfg.BaseDir)
+		case where == pathMissing || r.quiet(ctx, "test -d "+q(ctxDir), nil) != nil:
 			return fmt.Errorf("base directory %s does not exist in the repository", cfg.BaseDir)
 		}
 		pack := cfg.BuildPack
@@ -214,7 +219,7 @@ func (r *run) application(ctx context.Context) error {
 			tag = r.d.UUID
 		}
 		image = fmt.Sprintf("%s:%s", docker.ContainerName(r.r.UUID), tag)
-		if err := r.build(ctx, pack, cfg, ctxDir, image, buildEnv); err != nil {
+		if err := r.build(ctx, pack, cfg, src, ctxDir, image, buildEnv); err != nil {
 			return err
 		}
 	}
@@ -248,8 +253,10 @@ type gitAccess struct {
 }
 
 func (r *run) gitAccess(ctx context.Context, cfg *docker.AppConfig) (*gitAccess, error) {
-	// only ordinary transports (no ext:: and friends), never wait for a password prompt
-	a := &gitAccess{env: "GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file ", clean: cfg.GitURL}
+	// Never wait for a password prompt. Only ordinary transports (no ext:: and friends) — and a path
+	// on the server itself only for the repository that was configured, never for a submodule: its
+	// address comes from the repository, which could name any other repository on this machine.
+	a := &gitAccess{env: "GIT_TERMINAL_PROMPT=0 ", opts: gitTransports, clean: cfg.GitURL}
 	known, err := areaDir(r.base, "ssh", "known_hosts")
 	if err != nil {
 		return nil, err
@@ -288,10 +295,16 @@ func (r *run) gitAccess(ctx context.Context, cfg *docker.AppConfig) (*gitAccess,
 		if err := r.ex.WriteFile(ctx, cfgPath, []byte(content), 0o600); err != nil {
 			return nil, err
 		}
-		a.opts = " -c include.path=" + q(cfgPath)
+		a.opts += " -c include.path=" + q(cfgPath)
 	}
 	return a, nil
 }
+
+// gitTransports are the options, placed right after "git", that say what a repository may be fetched
+// over. They reach the commands git starts for submodules too. (GIT_ALLOW_PROTOCOL would be shorter,
+// but it allows every listed transport to submodules as well.)
+const gitTransports = " -c protocol.allow=never -c protocol.https.allow=always -c protocol.http.allow=always" +
+	" -c protocol.ssh.allow=always -c protocol.git.allow=always -c protocol.file.allow=user"
 
 func gitConfigQuote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
@@ -343,7 +356,7 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 		if commit != "" {
 			return "", fmt.Errorf("git could not check out commit %s: is it on branch %s? (%w)", commit, cfg.Branch, err)
 		}
-		return "", fmt.Errorf("git fetch failed — check the repository URL, the branch name and the credentials or deploy key (%w)", err)
+		return "", fmt.Errorf("git could not fetch the repository or one of its submodules — check the URL, the branch name and the credentials or deploy key (%w)", err)
 	}
 	info, err := r.ex.Output(ctx, "cd "+q(dir)+" && git log -1 --pretty=format:'%H%n%s'")
 	if err != nil {
@@ -380,7 +393,8 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir, image string, buildEnv map[string]string) error {
+// build makes the image from the checkout at src; dir is the base directory inside it.
+func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, src, dir, image string, buildEnv map[string]string) error {
 	platform := ""
 	if cfg.Platform != "" {
 		platform = " --platform " + q(cfg.Platform)
@@ -393,7 +407,13 @@ func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir
 	r.log.Logf("Building image %s with %s", image, pack)
 	switch pack {
 	case "dockerfile":
-		if r.quiet(ctx, "test -f "+q(path.Join(dir, cfg.DockerfilePath)), nil) != nil {
+		dockerfile := path.Join(dir, cfg.DockerfilePath)
+		switch where, err := r.whereIs(ctx, src, dockerfile); {
+		case err != nil:
+			return err
+		case where == pathOutside:
+			return fmt.Errorf("%s is a symbolic link that leads out of the repository", cfg.DockerfilePath)
+		case where == pathMissing || r.quiet(ctx, "test -f "+q(dockerfile), nil) != nil:
 			return fmt.Errorf("%s not found in the repository (base directory %s)", cfg.DockerfilePath, cfg.BaseDir)
 		}
 		return r.sh(ctx, fmt.Sprintf("cd %s && docker build%s%s%s -t %s -f %s .", q(dir), platform, labels, buildArgs, q(image), q(cfg.DockerfilePath)))
@@ -420,18 +440,30 @@ func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir
 		return r.sh(ctx, c)
 	case "static", "node":
 		df, ignore := generatedDockerfile(pack, cfg, sortedKeys(buildEnv))
-		if err := r.ex.WriteFile(ctx, path.Join(dir, "Dockerfile.gethost"), []byte(df), 0o644); err != nil {
+		// The Dockerfile and its ignore file are kept next to the checkout, never in it: the
+		// repository could hold a symbolic link under either name, and writing "into the checkout"
+		// would then write wherever that link points.
+		dockerfile := path.Join(r.work, "build", "Dockerfile")
+		if err := r.ex.WriteFile(ctx, dockerfile, []byte(df), 0o644); err != nil {
 			return err
 		}
-		// BuildKit prefers <Dockerfile>.dockerignore over .dockerignore: keep the repository's own rules
-		// and make sure neither git metadata nor these generated files end up in the image.
-		prep := fmt.Sprintf("cd %s && { printf '%%s\\n' %s; [ ! -f .dockerignore ] || cat .dockerignore; } > Dockerfile.gethost.dockerignore",
-			q(dir), strings.Join(quoteAll(ignore), " "))
-		if err := r.quiet(ctx, prep, r.log); err != nil {
+		// BuildKit reads <Dockerfile>.dockerignore instead of the repository's .dockerignore: keep the
+		// repository's own rules, and keep git's metadata out of the image.
+		rules := "printf '%s\\n' " + strings.Join(quoteAll(ignore), " ")
+		own := path.Join(dir, ".dockerignore")
+		switch where, err := r.whereIs(ctx, src, own); {
+		case err != nil:
+			return err
+		case where == pathOutside:
+			r.log.Logf("WARNING: .dockerignore is a symbolic link that leads out of the repository: it is not read.")
+		case where == pathInside:
+			rules += "; [ ! -f " + q(own) + " ] || cat " + q(own)
+		}
+		if err := r.quiet(ctx, "{ "+rules+"; } > "+q(dockerfile+".dockerignore"), r.log); err != nil {
 			return err
 		}
 		r.log.Logf("Generated Dockerfile:\n%s", df)
-		return r.sh(ctx, fmt.Sprintf("cd %s && docker build%s%s%s -t %s -f Dockerfile.gethost .", q(dir), platform, labels, buildArgs, q(image)))
+		return r.sh(ctx, fmt.Sprintf("cd %s && docker build%s%s%s -t %s -f %s .", q(dir), platform, labels, buildArgs, q(image), q(dockerfile)))
 	}
 	return fmt.Errorf("could not detect how to build this repository: add a Dockerfile, install nixpacks, or choose the static build pack")
 }
@@ -450,7 +482,7 @@ var reSimpleCommand = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+, -]+$`)
 // the patterns to keep out of the build context.
 // buildVars are the names of the build-time variables: a Dockerfile only sees a --build-arg that it declares.
 func generatedDockerfile(pack string, cfg *docker.AppConfig, buildVars []string) (dockerfile string, ignore []string) {
-	ignore = []string{".git", "Dockerfile.gethost", "Dockerfile.gethost.dockerignore"}
+	ignore = []string{".git"}
 	args, hasNodeEnv := "", false
 	for _, k := range buildVars {
 		if docker.ValidEnvKey(k) {
@@ -466,8 +498,8 @@ func generatedDockerfile(pack string, cfg *docker.AppConfig, buildVars []string)
 		if cfg.BuildCommand == "" {
 			// the repository itself is the site: do not publish what was never meant to be served
 			ignore = append(ignore, ".gitignore", ".gitmodules", ".github", ".dockerignore", ".env", ".env.*", "node_modules")
-			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n" +
-				"RUN rm -rf /usr/share/nginx/html/.git /usr/share/nginx/html/Dockerfile.gethost /usr/share/nginx/html/Dockerfile.gethost.dockerignore\n", ignore
+			// (the rm is for builders that know no ignore file next to a Dockerfile)
+			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nRUN rm -rf /usr/share/nginx/html/.git\n", ignore
 		}
 		ignore = append(ignore, "node_modules")
 		// development dependencies (the bundler) are needed for the build, so NODE_ENV=production
@@ -530,6 +562,25 @@ func jsonString(s string) string {
 func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, env map[string]string) error {
 	name := docker.ContainerName(r.r.UUID)
 	newName := name + "-" + r.d.UUID[:8]
+	labels := []string{docker.LabelManaged + "=true", docker.LabelResource + "=" + r.r.UUID, docker.LabelDeploy + "=" + r.d.UUID}
+	imageLabels, err := r.imageLabels(ctx, image)
+	if len(cfg.Domains) > 0 {
+		// before anything is touched: the proxy would read what the image says, too
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not read the labels of image %s: %w", image, err)
+		}
+		if err := refuseProxyLabels(image, imageLabels); err != nil {
+			return err
+		}
+		routes, err := r.routeLabels(cfg.Domains, cfg.Port)
+		if err != nil {
+			return err
+		}
+		labels = append(labels, routes...)
+	}
 	old, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -aq --filter label=%s=%s", docker.LabelResource, r.r.UUID))
 	if err != nil {
 		return err
@@ -589,8 +640,6 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 		r.ex.Run(c, "rm -f "+strings.Join(quoteAll(secretFiles), " "), nil)
 	}()
 
-	labels := []string{docker.LabelManaged + "=true", docker.LabelResource + "=" + r.r.UUID, docker.LabelDeploy + "=" + r.d.UUID}
-	labels = append(labels, docker.TraefikLabels(r.r.UUID, cfg.Domains, cfg.Port)...)
 	vols := make([]string, 0, len(cfg.Volumes))
 	for _, v := range cfg.Volumes {
 		if !strings.HasPrefix(v, "/") {
@@ -598,12 +647,11 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 		}
 		vols = append(vols, v)
 	}
-	initLabel, _ := r.ex.Output(ctx, fmt.Sprintf(`docker image inspect -f '{{index .Config.Labels "%s"}}' %s 2>/dev/null`, docker.LabelInit, q(image)))
 	spec := docker.RunSpec{
 		Name: newName, Alias: name, Image: image, EnvFile: envPath, EnvFiles: valueFiles,
 		Labels: labels, Ports: cfg.PortMappings, Volumes: vols,
 		Memory: cfg.MemoryLimit, CPUs: cfg.CPULimit, Platform: cfg.Platform,
-		Init: strings.TrimSpace(initLabel) == "1", HostGateway: true, LogRotation: r.logRotation(ctx),
+		Init: imageLabels[docker.LabelInit] == "1", HostGateway: true, LogRotation: r.logRotation(ctx),
 	}
 	if !sideBySide {
 		spec.Live = docker.LiveAlias(r.r.UUID)
@@ -711,6 +759,45 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 	return nil
 }
 
+// imageLabels returns the labels of an image on the server.
+func (r *run) imageLabels(ctx context.Context, image string) (map[string]string, error) {
+	out, err := r.ex.Output(ctx, "docker image inspect -f '{{json .Config.Labels}}' "+q(image))
+	if err != nil {
+		return nil, err
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(out), &labels); err != nil {
+		return nil, fmt.Errorf("unexpected answer %q", out)
+	}
+	return labels, nil
+}
+
+// refuseProxyLabels returns an error if an image that is about to get a domain brings labels for the
+// proxy: as part of a routed container they would be obeyed like the ones GET.host writes — for any
+// address, on any application of this server (see docker.RouteLabels).
+func refuseProxyLabels(image string, labels map[string]string) error {
+	found := docker.ProxyLabels(labels)
+	if len(found) == 0 {
+		return nil
+	}
+	if len(found) > 4 {
+		found = append(found[:4], fmt.Sprintf("and %d more", len(found)-4))
+	}
+	return fmt.Errorf("image %s brings its own rules for the proxy (labels %s). GET.host does not give a domain to such an image: "+
+		"its rules could answer for other addresses on this server. Remove the labels from the image (LABEL lines in its Dockerfile), or remove the domains of this resource",
+		image, strings.Join(found, ", "))
+}
+
+// routeLabels returns the labels that make the proxy route the given domains to this resource.
+func (r *run) routeLabels(domains []string, port int) ([]string, error) {
+	key, err := r.e.routeKey()
+	if err != nil {
+		return nil, err
+	}
+	r.log.Redact(key) // commands are logged with their labels
+	return docker.RouteLabels(key, r.r.UUID, domains, port), nil
+}
+
 // routedPort returns the container port the proxy sends requests to for the given containers (0 if
 // they carry no routes).
 func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
@@ -732,11 +819,13 @@ func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
 
 const (
 	startupWait   = 5 * time.Minute // for containers whose own health check is still "starting"
-	pollEvery     = 2 * time.Second
-	stablePolls   = 5 // consecutive good polls before a container without health check counts as up
+	stablePolls   = 5               // consecutive good polls before a container without health check counts as up
 	maxRestarts   = 3
 	probeAttempts = 30
 )
+
+// pollEvery is how often a starting container is looked at (a variable for the tests).
+var pollEvery = 2 * time.Second
 
 // containerState is what docker inspect says about a starting container.
 type containerState struct {
@@ -986,8 +1075,13 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		return fmt.Errorf("choose the compose service that should receive the domain (services: %s)", strings.Join(model.ServiceNames(), ", "))
 	}
 	spec := docker.OverrideSpec{UUID: r.r.UUID, Main: main, LogRotation: r.logRotation(ctx)}
+	routed := main != "" && len(c.domains) > 0 && model.RoutableMain(main)
 	if main != "" {
-		spec.Labels = docker.TraefikLabels(r.r.UUID, c.domains, c.port)
+		if routed {
+			if spec.Labels, err = r.routeLabels(c.domains, c.port); err != nil {
+				return err
+			}
+		}
 		if c.inject {
 			spec.Env = c.vars
 		}
@@ -1015,6 +1109,16 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		}
 		r.log.Logf("Could not pull newer images; continuing with what is on the server.")
 	}
+	// The service with the domains is the one container of the project whose labels the proxy reads,
+	// and with them those of its image (see docker.RouteLabels). An image that is already here is
+	// looked at before anything is replaced …
+	if image := model.Services[main].Image; routed && image != "" {
+		if labels, err := r.imageLabels(ctx, image); err == nil {
+			if err := refuseProxyLabels(image, labels); err != nil {
+				return err
+			}
+		}
+	}
 	// Containers are created first and started second: in between, the main service joins the
 	// networks of GET.host (see docker.AttachMain), so it starts with all its networks in place.
 	create := "create --remove-orphans"
@@ -1037,11 +1141,35 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	if err := r.sh(ctx, files.Command(create)); err != nil {
 		return err
 	}
+	if routed {
+		// … and the image the containers were really created from (it may have been built or pulled
+		// just now) before they start: the proxy does not look at containers that are not running.
+		out, err := r.ex.Output(ctx, docker.MainImageLabels(r.r.UUID, main))
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not read the labels of the image of service %s: %w", main, err)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			var labels map[string]string
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(line), &labels); err != nil {
+				return fmt.Errorf("could not read the labels of the image of service %s: unexpected answer %q", main, line)
+			}
+			if err := refuseProxyLabels("of service "+main, labels); err != nil {
+				return err
+			}
+		}
+	}
 	if err := attach(); err != nil {
 		return err
 	}
 	r.log.Logf("Starting services")
-	if err := r.sh(ctx, files.Command("up -d --remove-orphans")); err != nil {
+	// --pull never: the images are the ones that were just looked at
+	if err := r.sh(ctx, files.Command("up -d --remove-orphans --pull never")); err != nil {
 		return err
 	}
 	if err := attach(); err != nil { // a container that compose replaced while starting the project

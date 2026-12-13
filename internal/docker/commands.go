@@ -76,6 +76,7 @@ const LocalNames = "--dns-search . --dns-opt ndots:1"
 
 // ProxyOptions configures the Traefik reverse proxy.
 type ProxyOptions struct {
+	RouteKey    string // only containers labelled with it are routed to (see RouteLabels)
 	ACMEEmail   string // optional: Let's Encrypt contact address
 	DynamicDir  string // host path holding file-provider config (instance route etc.)
 	HTTPPort    int
@@ -90,6 +91,10 @@ func StartProxy(o ProxyOptions) string {
 	}
 	if o.HTTPSPort == 0 {
 		o.HTTPSPort = 443
+	}
+	if o.RouteKey == "" {
+		// an empty value would match every container that has no such label at all
+		o.RouteKey = "unset"
 	}
 	args := []string{
 		"docker create --name " + ProxyContainer,
@@ -116,6 +121,8 @@ func StartProxy(o ProxyOptions) string {
 		"--providers.docker=true",
 		"--providers.docker.exposedbydefault=false",
 		"--providers.docker.network="+Network,
+		// labels count only on containers GET.host marked for routing, not on whatever an image brings
+		"--providers.docker.constraints="+q("Label(`"+LabelRoute+"`,`"+o.RouteKey+"`)"),
 		"--providers.file.directory=/dynamic",
 		"--providers.file.watch=true",
 		"--entrypoints.http.address=:80",

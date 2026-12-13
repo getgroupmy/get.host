@@ -40,9 +40,10 @@ import (
 
 // fakeExec stands in for a Docker host: it records commands and answers them with a handler.
 type fakeExec struct {
-	mu     sync.Mutex
-	cmds   []string
-	handle func(cmd string) (string, error)
+	mu          sync.Mutex
+	cmds        []string
+	interrupted int // commands whose context had ended when they returned
+	handle      func(cmd string) (string, error)
 }
 
 func (f *fakeExec) Run(ctx context.Context, cmd string, out io.Writer) error {
@@ -59,6 +60,9 @@ func (f *fakeExec) Run(ctx context.Context, cmd string, out io.Writer) error {
 		io.WriteString(out, text)
 	}
 	if ctx.Err() != nil {
+		f.mu.Lock()
+		f.interrupted++
+		f.mu.Unlock()
 		return ctx.Err()
 	}
 	return err
@@ -1327,7 +1331,9 @@ func TestWebhooks(t *testing.T) {
 		t.Fatalf("events that deploy nothing started %d deployments", n)
 	}
 	started := world.do("POST", gh, body, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, body)).want(202).object()
-	if d := newest(); d.UUID != started["deployment"] || d.CommitSHA != sha || d.Trigger != "github push" || d.Status != "queued" {
+	// what is deployed is what the branch points to then, not the commit of the event: an event
+	// that arrives late or is delivered again must not put an older commit back into production
+	if d := newest(); d.UUID != started["deployment"] || d.CommitSHA != "" || d.Trigger != "github push" || d.Status != "queued" {
 		t.Fatalf("deployment: %+v", d)
 	}
 	// the same document as a form field, as GitHub sends it when asked to
@@ -1340,6 +1346,11 @@ func TestWebhooks(t *testing.T) {
 	tag := push("refs/tags/v1.2", sha)
 	world.do("POST", gh, tag, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, tag)).want(202)
 	world.do("POST", gh, body, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, body)).want(200) // main is not tracked any more
+	// … also when the application names the tag in full
+	c.do("PUT", "/api/resources/"+uuid, map[string]any{"config": map[string]any{"branch": "refs/tags/v1.2"}}).want(200)
+	world.do("POST", gh, tag, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, tag)).want(202)
+	sameName := push("refs/heads/v1.2", sha) // a branch of the same name is something else
+	world.do("POST", gh, sameName, "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, sameName)).want(200)
 	world.do("POST", gh, []byte("{"), "X-GitHub-Event", "push", "X-Hub-Signature-256", "sha256="+signature(secret, []byte("{"))).want(400)
 	c.do("PUT", "/api/resources/"+uuid, map[string]any{"config": map[string]any{"branch": "main"}}).want(200)
 
@@ -1354,8 +1365,14 @@ func TestWebhooks(t *testing.T) {
 	}
 	lab := []byte(`{"ref":"refs/heads/main","after":"` + sha + `","checkout_sha":"89abcdef0123456789abcdef0123456789abcdef"}`)
 	world.do("POST", gl, lab, "X-Gitlab-Event", "Push Hook", "X-Gitlab-Token", secret).want(202)
-	if d := newest(); d.CommitSHA != "89abcdef0123456789abcdef0123456789abcdef" || d.Trigger != "gitlab push" {
+	if d := newest(); d.CommitSHA != "" || d.Trigger != "gitlab push" {
 		t.Fatalf("deployment: %+v", d)
+	}
+	gone = []byte(`{"ref":"refs/heads/main","after":"0000000000000000000000000000000000000000"}`)
+	before = len(deployments())
+	world.do("POST", gl, gone, "X-Gitlab-Event", "Push Hook", "X-Gitlab-Token", secret).want(200)
+	if n := len(deployments()); n != before {
+		t.Fatalf("a deleted branch started a deployment")
 	}
 
 	// ---- anything else
@@ -1513,6 +1530,8 @@ func TestDeployRunsThroughTheEngine(t *testing.T) {
 			return "json-file\n", nil
 		case strings.Contains(cmd, "RepoDigests"):
 			return "nginx@sha256:" + strings.Repeat("cd", 32) + "\n", nil
+		case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}'"):
+			return "null\n", nil // an image without labels
 		}
 		return "", nil
 	})
@@ -1587,7 +1606,7 @@ func TestActions(t *testing.T) {
 		}
 		return "", nil
 	})
-	if r := c.do("POST", "/api/resources/"+uuid+"/stop", nil); r.Code != 400 || !strings.Contains(r.errorText(), "stop failed") {
+	if r := c.do("POST", "/api/resources/"+uuid+"/stop", nil); r.Code != 502 || !strings.Contains(r.errorText(), "stop failed") {
 		t.Errorf("a failing action: %d %s", r.Code, r.Body)
 	}
 
@@ -1674,6 +1693,10 @@ func TestBackups(t *testing.T) {
 			}
 		case strings.HasPrefix(cmd, "cat "):
 			return dump, nil
+		case strings.HasPrefix(cmd, "rm -f "):
+			if unreachable {
+				return "", errors.New("ssh: connect to host 203.0.113.10 port 22: connection refused")
+			}
 		}
 		return "", nil
 	})
@@ -1713,8 +1736,15 @@ func TestBackups(t *testing.T) {
 	c.do("POST", "/api/backups/"+id+"/restore", nil).want(404)
 	set(func() { missing, unreachable = false, true })
 	c.do("GET", "/api/backups/"+id+"/download", nil).want(502)
-	if r := c.do("POST", "/api/backups/"+id+"/restore", nil); r.Code != 400 || !strings.Contains(r.errorText(), "connection refused") {
+	if r := c.do("POST", "/api/backups/"+id+"/restore", nil); r.Code != 502 || !strings.Contains(r.errorText(), "connection refused") {
 		t.Errorf("restore from an unreachable server: %d %s", r.Code, r.Body)
+	}
+	// a backup whose file cannot be removed stays listed: a dump nobody knows of would stay on the server for good
+	if r := c.do("DELETE", "/api/backups/"+id, nil); r.Code != 502 || !strings.Contains(r.errorText(), "stays listed") {
+		t.Errorf("deleting a backup on an unreachable server: %d %s", r.Code, r.Body)
+	}
+	if left := c.do("GET", "/api/resources/"+uuid+"/backups", nil).list(); len(left) != 1 {
+		t.Errorf("the backup is gone from the list although its file is still on the server: %v", left)
 	}
 	set(func() { unreachable = false })
 

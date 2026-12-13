@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -37,7 +38,7 @@ func cleanName(name, what string) (string, error) {
 	if name == "" {
 		return "", errors.New(what + " name is required")
 	}
-	if len(name) > maxNameLen || strings.ContainsAny(name, "\r\n\x00") {
+	if utf8.RuneCountInString(name) > maxNameLen || strings.ContainsAny(name, "\r\n\x00") {
 		return "", fmt.Errorf("%s name must be a single line of up to %d characters", what, maxNameLen)
 	}
 	return name, nil
@@ -45,7 +46,7 @@ func cleanName(name, what string) (string, error) {
 
 func cleanDescription(d string) (string, error) {
 	d = strings.TrimSpace(d)
-	if len(d) > maxDescriptionLen {
+	if utf8.RuneCountInString(d) > maxDescriptionLen {
 		return "", fmt.Errorf("the description can be up to %d characters long", maxDescriptionLen)
 	}
 	return d, nil
@@ -93,7 +94,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, u *store.Us
 func (s *Server) cleanSetting(k, v string) (string, error) {
 	switch k {
 	case "instance_name":
-		if len(v) > 60 || strings.ContainsAny(v, "\r\n\x00") {
+		if utf8.RuneCountInString(v) > 60 || strings.ContainsAny(v, "\r\n\x00") {
 			return "", errors.New("the instance name can be up to 60 characters long")
 		}
 	case "instance_domain":
@@ -445,7 +446,17 @@ func (s *Server) applyServerBody(sv *store.Server, b serverBody) error {
 	if sv.IsLocal {
 		return nil // the machine GET.host runs on needs no address and no key
 	}
+	// an update that does not mention the address, the user, the port or the key keeps them
 	host := strings.TrimSpace(b.Host)
+	if host == "" {
+		host = sv.Host
+	}
+	if b.User == "" {
+		b.User = sv.User
+	}
+	if b.Port == 0 {
+		b.Port = sv.Port
+	}
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
 		host = ip.String()
 	} else if len(host) > 253 || !reHostname.MatchString(host) {
@@ -463,14 +474,18 @@ func (s *Server) applyServerBody(sv *store.Server, b serverBody) error {
 	if b.Port < 1 || b.Port > 65535 {
 		return errors.New("the SSH port must be between 1 and 65535")
 	}
-	if b.KeyUUID == "" {
+	keyID := sv.KeyID
+	if b.KeyUUID != "" {
+		k, err := s.Store.KeyByUUID(b.KeyUUID)
+		if err != nil {
+			return errors.New("SSH key not found")
+		}
+		keyID = &k.ID
+	}
+	if keyID == nil {
 		return errors.New("choose an SSH key")
 	}
-	k, err := s.Store.KeyByUUID(b.KeyUUID)
-	if err != nil {
-		return errors.New("SSH key not found")
-	}
-	sv.Host, sv.Port, sv.User, sv.KeyID = host, b.Port, b.User, &k.ID
+	sv.Host, sv.Port, sv.User, sv.KeyID = host, b.Port, b.User, keyID
 	return nil
 }
 
@@ -591,7 +606,9 @@ func (s *Server) serverFromPath(w http.ResponseWriter, r *http.Request) *store.S
 
 func (s *Server) validateServer(w http.ResponseWriter, r *http.Request, u *store.User) {
 	if sv := s.serverFromPath(w, r); sv != nil {
-		writeJSON(w, 200, s.Engine.CheckServer(r.Context(), sv))
+		// the check writes down what it finds: one that is cut short by a closed tab would
+		// write down a server that does not answer
+		writeJSON(w, 200, s.Engine.CheckServer(context.WithoutCancel(r.Context()), sv))
 	}
 }
 
@@ -621,8 +638,11 @@ func (s *Server) installDocker(w http.ResponseWriter, r *http.Request, u *store.
 		return
 	}
 	s.Store.Audit(u.Email, "install docker", sv.Name)
-	out := newStream(w)
-	if err := s.Engine.InstallDocker(r.Context(), sv, out); err != nil {
+	// Once begun, the installation runs to its end: a package manager that is cut off half-way
+	// (a closed tab, a laptop that goes to sleep) leaves a server that needs repair by hand. Its
+	// output is still read when nobody listens any more.
+	out := patient{newStream(w)}
+	if err := s.Engine.InstallDocker(context.WithoutCancel(r.Context()), sv, out); err != nil {
 		fmt.Fprintf(out, "\nERROR: %v\n", err)
 	}
 }
@@ -635,7 +655,7 @@ func (s *Server) startProxy(w http.ResponseWriter, r *http.Request, u *store.Use
 	// started for good: a closed browser tab must not leave the proxy half replaced
 	ctx := context.WithoutCancel(r.Context())
 	if err := s.Engine.StartProxy(ctx, sv, s.Store.Setting("instance_domain", ""), s.Port); err != nil {
-		fail(w, err)
+		writeErr(w, 502, err.Error())
 		return
 	}
 	s.Store.Audit(u.Email, "start proxy", sv.Name)
@@ -648,7 +668,7 @@ func (s *Server) stopProxy(w http.ResponseWriter, r *http.Request, u *store.User
 		return
 	}
 	if err := s.Engine.StopProxy(context.WithoutCancel(r.Context()), sv); err != nil {
-		fail(w, err)
+		writeErr(w, 502, err.Error())
 		return
 	}
 	s.Store.Audit(u.Email, "stop proxy", sv.Name)
@@ -662,7 +682,7 @@ func (s *Server) serverMetrics(w http.ResponseWriter, r *http.Request, u *store.
 	}
 	m, err := s.Engine.Metrics(r.Context(), sv)
 	if err != nil {
-		fail(w, err)
+		writeErr(w, 502, err.Error())
 		return
 	}
 	writeJSON(w, 200, m)

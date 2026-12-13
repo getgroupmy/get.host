@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -203,3 +204,83 @@ func TestBackupDue(t *testing.T) {
 		}
 	}
 }
+
+// What was stopped on purpose is not reported as a failure: Docker says "exited" for a stopped
+// container, and the status sync leaves "stopped" in place for as long as nothing runs.
+func TestSyncKeepsAStoppedResourceStopped(t *testing.T) {
+	w := newWorld(t)
+	notes := &recorder{}
+	w.s.Notifier = notes
+	w.st.SetResourceStatus(w.r.ID, "stopped")
+	answer := w.r.UUID + "||exited|Exited (137) 2 minutes ago\n"
+	w.ex.handle = func(cmd string) (string, error) {
+		if cmd == docker.PSCommand {
+			return answer, nil
+		}
+		return "", nil
+	}
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "stopped" {
+		t.Fatalf("status %q, want stopped", got)
+	}
+
+	// somebody starts it by hand: that is seen …
+	answer = w.r.UUID + "||running|Up 1 second\n"
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "running" {
+		t.Fatalf("status %q, want running", got)
+	}
+	// … and when it goes down by itself afterwards, that is a failure worth telling about
+	answer = w.r.UUID + "||exited|Exited (1) 1 second ago\n"
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "exited" {
+		t.Fatalf("status %q, want exited", got)
+	}
+	if len(notes.events) != 1 || notes.events[0] != "resource_down" {
+		t.Fatalf("notifications %v, want one resource_down", notes.events)
+	}
+}
+
+// A server that stops answering turns what ran into "unknown" — but what was stopped is still
+// stopped when the server is back.
+func TestSyncKeepsAStoppedResourceStoppedWhileItsServerIsAway(t *testing.T) {
+	w := newWorld(t)
+	w.st.SetResourceStatus(w.r.ID, "stopped")
+	other, err := w.st.CreateResource(&store.Resource{EnvironmentID: w.r.EnvironmentID, ServerID: w.sv.ID, Kind: store.KindApp, Name: "api", Config: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.st.SetResourceStatus(other.ID, "running")
+	down := true
+	w.ex.handle = func(cmd string) (string, error) {
+		if down {
+			return "", errors.New("Cannot connect to the Docker daemon")
+		}
+		if cmd == docker.PSCommand {
+			return w.r.UUID + "||exited|Exited (137) 3 hours ago\n" + other.UUID + "||running|Up 3 hours\n", nil
+		}
+		return "", nil
+	}
+	st := &serverState{}
+	for i := 0; i < failuresBeforeDown+1; i++ {
+		w.s.syncServer(context.Background(), w.sv, st)
+	}
+	if cur, _ := w.st.ResourceByID(other.ID); cur.Status != "unknown" {
+		t.Fatalf("the running application is %q while the server does not answer, want unknown", cur.Status)
+	}
+	if got := w.status(t); got != "stopped" {
+		t.Fatalf("the stopped application is %q while the server does not answer, want stopped", got)
+	}
+	down = false
+	w.s.syncServer(context.Background(), w.sv, st)
+	if cur, _ := w.st.ResourceByID(other.ID); cur.Status != "running" {
+		t.Fatalf("the running application is %q after the server came back", cur.Status)
+	}
+	if got := w.status(t); got != "stopped" {
+		t.Fatalf("the stopped application is %q after the server came back, want stopped", got)
+	}
+}
+
+type recorder struct{ events []string }
+
+func (r *recorder) Notify(event, _, _ string) { r.events = append(r.events, event) }

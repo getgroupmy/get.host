@@ -434,6 +434,70 @@ func TestLifecycleCommandsUseLabels(t *testing.T) {
 	}
 }
 
+func TestRouteLabels(t *testing.T) {
+	if got := RouteLabels("k3y", "u1", nil, 80); got != nil {
+		t.Errorf("a resource without domains needs no labels for the proxy: %v", got)
+	}
+	got := RouteLabels("k3y", "u1", []string{"https://app.example.com"}, 3000)
+	routes := TraefikLabels("u1", []string{"https://app.example.com"}, 3000)
+	if len(got) != len(routes)+1 || got[0] != "host.get.route=k3y" || strings.Join(got[1:], "\n") != strings.Join(routes, "\n") {
+		t.Errorf("labels: %v", got)
+	}
+	// the routes themselves do not depend on the key: a container started before and one started
+	// after a new key define the same names in the same way
+	if strings.Join(RouteLabels("other", "u1", []string{"https://app.example.com"}, 3000)[1:], "\n") != strings.Join(routes, "\n") {
+		t.Error("routes changed with the key")
+	}
+}
+
+func TestProxyLabels(t *testing.T) {
+	got := ProxyLabels(map[string]string{
+		"traefik.enable":                 "true",
+		"Traefik.HTTP.Routers.x.Rule":    "Host(`a`)",
+		"TRAEFIK.tcp.routers.y.rule":     "HostSNI(`*`)",
+		"traefik":                        "x",
+		"traefikish.enable":              "true",
+		"org.opencontainers.image.title": "traefik",
+		"com.example.traefik.enable":     "true",
+		"host.get.route":                 "guess",
+		"host.get.init":                  "1",
+		"maintainer":                     "traefik.enable=true",
+		"traefik.http.services.s.loadbalancer.server.url": "http://elsewhere",
+	})
+	want := "TRAEFIK.tcp.routers.y.rule|Traefik.HTTP.Routers.x.Rule|traefik|traefik.enable|traefik.http.services.s.loadbalancer.server.url"
+	if strings.Join(got, "|") != want {
+		t.Errorf("got %v", got)
+	}
+	if ProxyLabels(nil) != nil || ProxyLabels(map[string]string{"a": "b"}) != nil {
+		t.Error("labels found where there are none")
+	}
+}
+
+func TestMainImageLabels(t *testing.T) {
+	cmd := MainImageLabels("u1", "web")
+	calls, out, err := fakeDocker(t, `case "$*" in
+		"ps -aq"*) echo c1; echo c2;;
+		"inspect -f {{.Image}} c1") echo sha256:one;;
+		"inspect -f {{.Image}} c2") echo sha256:two;;
+		"image inspect -f {{json .Config.Labels}} sha256:one") echo '{"a":"b"}';;
+		"image inspect -f {{json .Config.Labels}} sha256:two") echo null;;
+		*) return 1;;
+	esac`, cmd)
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if strings.TrimSpace(out) != "{\"a\":\"b\"}\nnull" {
+		t.Errorf("output %q", out)
+	}
+	if len(calls) == 0 || !strings.Contains(calls[0], "label=com.docker.compose.project=gh-u1") || !strings.Contains(calls[0], "label=com.docker.compose.service=web") {
+		t.Errorf("calls: %v", calls)
+	}
+	// an image that cannot be looked at is an error, not an image without labels
+	if _, out, err := fakeDocker(t, `case "$*" in "ps -aq"*) echo c1;; "inspect -f {{.Image}} c1") echo sha256:one;; *) return 1;; esac`, cmd); err == nil {
+		t.Errorf("no error: %s", out)
+	}
+}
+
 func TestStartProxy(t *testing.T) {
 	cmd := StartProxy(ProxyOptions{DynamicDir: "/base/proxy/dynamic"})
 	if strings.Contains(cmd, "acme.email") {
@@ -450,6 +514,15 @@ func TestStartProxy(t *testing.T) {
 	}
 	if strings.Contains(cmd, "http3") {
 		t.Error("no HTTP/3 flags")
+	}
+	// Labels count only on containers that carry the installation's route key. Without a key no
+	// container may match — an empty value would match every container that has no such label.
+	if !strings.Contains(cmd, " --providers.docker.constraints='Label(`host.get.route`,`unset`)' ") {
+		t.Errorf("no constraint without a route key: %s", cmd)
+	}
+	keyed := StartProxy(ProxyOptions{DynamicDir: "/d", RouteKey: "0123abcd"})
+	if !strings.Contains(keyed, " --providers.docker.constraints='Label(`host.get.route`,`0123abcd`)' ") || !strings.Contains(keyed, "--providers.docker.exposedbydefault=false") {
+		t.Errorf("route key not applied: %s", keyed)
 	}
 	withMail := StartProxy(ProxyOptions{DynamicDir: "/d", ACMEEmail: "me@example.org", HTTPPort: 8080, HTTPSPort: 8443})
 	if !strings.Contains(withMail, "acme.email='me@example.org'") || !strings.Contains(withMail, "-p 8080:80 -p 8443:443") {
@@ -756,5 +829,38 @@ func TestBackupFilesArePrivate(t *testing.T) {
 		if umask < 0 || dir < 0 || dump < 0 || umask > dump || dir > dump {
 			t.Errorf("%s: the dump is written before its file and directory are private: %s", e.ID, cmd)
 		}
+	}
+}
+
+// A source and a build pack that do not fit together are refused when they are saved, not when
+// the first deployment fails on them.
+func TestAppSourceAndBuildPackFit(t *testing.T) {
+	base := func(source, pack string) *AppConfig {
+		c := &AppConfig{Source: source, BuildPack: pack, GitURL: "https://git.example.com/a/b.git", Image: "nginx:alpine", Port: 80}
+		c.Normalize()
+		return c
+	}
+	for _, c := range []struct {
+		source, pack string
+		ok           bool
+	}{
+		{"git", "auto", true},
+		{"git", "dockerfile", true},
+		{"git", "compose", true},
+		{"", "", true}, // nothing said: a git repository, built automatically
+		{"image", "", true},
+		{"image", "dockerfile", true}, // the pack of an image application is always "image"
+		{"git", "image", false},
+		{"docker", "", false},
+		{"Image", "", false},
+		{"registry", "image", false},
+	} {
+		err := base(c.source, c.pack).Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("source %q with build pack %q: %v, want ok=%v", c.source, c.pack, err, c.ok)
+		}
+	}
+	if c := base("image", "dockerfile"); c.BuildPack != "image" {
+		t.Errorf("build pack of an image application: %q", c.BuildPack)
 	}
 }

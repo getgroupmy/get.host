@@ -120,6 +120,39 @@ func remoteAddress(ctx context.Context, host string) net.IP {
 	return addrs[0].IP
 }
 
+// wildcardLeadsTo reports whether names under the wildcard domain resolve to the server at host.
+func wildcardLeadsTo(ctx context.Context, wildcard, host string) bool {
+	u, err := url.Parse(docker.NormalizeDomain(wildcard))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var server []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		server = []net.IP{ip}
+	} else if addrs, err := lookupIP(ctx, host); err == nil {
+		for _, a := range addrs {
+			server = append(server, a.IP)
+		}
+	}
+	if len(server) == 0 {
+		return false
+	}
+	names, err := lookupIP(ctx, "gethost-check."+u.Hostname())
+	if err != nil {
+		return false
+	}
+	for _, n := range names {
+		for _, ip := range server {
+			if n.IP.Equal(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sslipHost is the sslip.io name that resolves to ip (a free wildcard DNS service).
 func sslipHost(ip net.IP) string {
 	if v4 := ip.To4(); v4 != nil {
@@ -208,6 +241,11 @@ func generatedDomain(sub, wildcard string, ip net.IP, httpPort int) string {
 func (s *Server) suggestDomain(r *http.Request, name, uuid string, sv *store.Server) string {
 	sub := slug(name) + "-" + uuid[:4]
 	wildcard := s.Store.Setting("wildcard_domain", "")
+	if wildcard != "" && !sv.IsLocal && !wildcardLeadsTo(r.Context(), wildcard, sv.Host) {
+		// the wildcard names this machine (or whatever it was pointed at): an application on
+		// another server would get an address that never reaches it
+		wildcard = ""
+	}
 	var ip net.IP
 	if wildcard == "" {
 		if sv.IsLocal {

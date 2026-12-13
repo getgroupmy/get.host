@@ -297,7 +297,13 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 			name = repoName(c.GitURL, c.Image)
 		}
 		c.WebhookSecret = store.RandomHex(20)
-		c.AutoDeploy = true
+		// pushes deploy unless the request says otherwise
+		var asked struct {
+			AutoDeploy *bool `json:"auto_deploy"`
+		}
+		if json.Unmarshal(b.Config, &asked); asked.AutoDeploy == nil {
+			c.AutoDeploy = true
+		}
 		if err := s.checkGitKey(c); err != nil {
 			fail(w, err)
 			return
@@ -683,7 +689,7 @@ func (s *Server) resourceAction(w http.ResponseWriter, r *http.Request, u *store
 	case errors.Is(err, deploy.ErrNotDeployed):
 		writeErr(w, 400, "nothing is deployed yet")
 	default:
-		writeErr(w, 400, action+" failed: "+err.Error())
+		writeErr(w, 502, action+" failed: "+err.Error())
 	}
 }
 
@@ -915,6 +921,10 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request, u *store.
 	if b == nil {
 		return
 	}
+	if b.Status != "success" {
+		writeErr(w, 400, "only a finished backup can be restored")
+		return
+	}
 	s.Store.Audit(u.Email, "restore backup", res.Name+" "+b.Filename)
 	// a restore that stops half-way leaves a broken database: it does not end with the request
 	out, err := s.Engine.Restore(context.WithoutCancel(r.Context()), res, b)
@@ -926,7 +936,7 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request, u *store.
 	case errors.Is(err, deploy.ErrBackupMissing):
 		writeErr(w, 404, err.Error())
 	default:
-		writeErr(w, 400, "restore failed: "+err.Error())
+		writeErr(w, 502, "restore failed: "+err.Error())
 	}
 }
 
@@ -970,7 +980,11 @@ func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request, u *store.U
 		writeErr(w, 409, "this backup is still running")
 		return
 	}
-	s.Engine.DeleteBackupFile(res, b)
+	// the record goes only with the file: a dump nobody lists any more would stay on the server for good
+	if err := s.Engine.DeleteBackupFile(res, b); err != nil {
+		writeErr(w, 502, "the backup file could not be removed from the server, so the backup stays listed: "+err.Error())
+		return
+	}
 	if err := s.Store.DeleteBackup(b.ID); err != nil {
 		fail(w, err)
 		return

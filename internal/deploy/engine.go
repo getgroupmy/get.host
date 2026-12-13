@@ -64,6 +64,30 @@ type Engine struct {
 
 	// Dial, when set, replaces how servers are reached. Tests use it to stand in for Docker hosts.
 	Dial func(sv *store.Server) (executor.Executor, error)
+
+	keyMu sync.Mutex
+	key   string // see routeKey
+
+	installMu  sync.Mutex
+	installing map[int64]bool // servers on which Docker is being installed right now
+}
+
+// routeKey returns the value by which the proxies of this installation recognise the containers
+// they may route to (see docker.RouteLabels). It is made on first use and kept in the database.
+func (e *Engine) routeKey() (string, error) {
+	e.keyMu.Lock()
+	defer e.keyMu.Unlock()
+	if e.key == "" {
+		k := e.Store.Setting("route_key", "")
+		if k == "" {
+			k = store.RandomHex(16)
+			if err := e.Store.SetSetting("route_key", k); err != nil {
+				return "", fmt.Errorf("could not store the route key of the proxy: %w", err)
+			}
+		}
+		e.key = k
+	}
+	return e.key, nil
 }
 
 func New(s *store.Store, dataDir string, n Notifier) *Engine {
@@ -650,6 +674,7 @@ func (e *Engine) process(parent context.Context, id int64) {
 	if !e.Store.StartDeployment(d.ID) {
 		return // cancelled or superseded while it waited
 	}
+	before := r.Status
 	e.Store.SetResourceStatus(r.ID, "deploying")
 	lw := newLogWriter(e.Store, d.ID)
 	defer lw.Close()
@@ -680,7 +705,7 @@ func (e *Engine) process(parent context.Context, id int64) {
 	j.over.Store(true)
 	e.Store.FinishDeployment(d.ID, status)
 	e.Store.PruneDeployments(r.ID, keepDeployments)
-	e.RefreshResourceStatus(context.Background(), r)
+	e.refreshStatus(context.Background(), r, before)
 	if e.Notifier != nil && status != "cancelled" { // whoever cancelled it knows
 		title := fmt.Sprintf("%s: deployment %s", r.Name, status)
 		e.Notifier.Notify("deployment_"+status, title, fmt.Sprintf("Resource %s (%s), deployment %s", r.Name, r.Kind, d.UUID))
@@ -729,6 +754,12 @@ func (e *Engine) execute(ctx context.Context, r *store.Resource, d *store.Deploy
 // When the server cannot be asked, the last known status stays — unless it says "deploying",
 // which would otherwise never go away.
 func (e *Engine) RefreshResourceStatus(ctx context.Context, r *store.Resource) {
+	e.refreshStatus(ctx, r, "")
+}
+
+// refreshStatus is RefreshResourceStatus for a resource whose status was before until now (see
+// RestingStatus).
+func (e *Engine) refreshStatus(ctx context.Context, r *store.Resource, before string) {
 	status := "unknown"
 	if ex, _, err := e.ExecutorForResource(r); err == nil {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -737,6 +768,7 @@ func (e *Engine) RefreshResourceStatus(ctx context.Context, r *store.Resource) {
 			status = AggregateStatus(states[r.UUID])
 		}
 	}
+	status = RestingStatus(status, before)
 	if status == "unknown" {
 		if cur, err := e.Store.ResourceByID(r.ID); err != nil || cur.Status != "deploying" {
 			return
@@ -776,6 +808,17 @@ func ContainerStates(ctx context.Context, ex executor.Executor) (map[string][]st
 		res[id] = append(res[id], state)
 	}
 	return res, nil
+}
+
+// RestingStatus tells a resource that was stopped on purpose from one whose containers went down
+// by themselves. Docker reports "exited" for both. A resource that is "stopped" — by the Stop
+// button, or because it was never deployed — stays so for as long as nothing of it runs, also
+// while its server does not answer: it needs nobody's attention.
+func RestingStatus(observed, before string) string {
+	if before == "stopped" && (observed == "exited" || observed == "unknown") {
+		return "stopped"
+	}
+	return observed
 }
 
 // AggregateStatus condenses container states into one resource status.

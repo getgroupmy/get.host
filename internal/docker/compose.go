@@ -146,6 +146,14 @@ func AttachMain(uuid, service string) string {
 		join(Network, ContainerName(uuid)) + join(IngressNetwork, LiveAlias(uuid)) + "done"
 }
 
+// MainImageLabels prints the labels of the image behind each container of a compose project's main
+// service, as JSON, one line per container. It works on containers that were created but not started.
+func MainImageLabels(uuid, service string) string {
+	return fmt.Sprintf(`for c in $(docker ps -aq --filter %s --filter %s --filter label=com.docker.compose.oneoff=False); do `+
+		`i=$(docker inspect -f '{{.Image}}' "$c") && docker image inspect -f '{{json .Config.Labels}}' "$i" || exit 1; done`,
+		q("label="+ComposeProjectLabel+"="+ContainerName(uuid)), q("label="+ComposeServiceLabel+"="+service))
+}
+
 // yamlQuote renders a double-quoted YAML scalar. "$" is doubled because compose interpolates
 // variables in every file it reads, including this one.
 func yamlQuote(s string) string {

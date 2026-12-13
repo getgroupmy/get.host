@@ -7,6 +7,8 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -484,10 +486,16 @@ func (s *SSH) Output(ctx context.Context, c string) (string, error) {
 }
 
 func (s *SSH) WriteFile(ctx context.Context, p string, content []byte, mode os.FileMode) error {
-	// write to a temp file that only the owner can read, then move it into place
-	tmp := p + ".gethost-tmp"
-	cmd := fmt.Sprintf("mkdir -p %s && (umask 077 && cat > %s) && chmod %o %s && mv -f %s %s",
-		Quote(path.Dir(p)), Quote(tmp), mode.Perm(), Quote(tmp), Quote(tmp), Quote(p))
+	// Written to a temporary file that only the owner can read, then moved into place. The temporary
+	// name cannot be known beforehand, and a file — or a link to one — that waits under it all the
+	// same is not written to (set -C).
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return err
+	}
+	tmp := path.Join(path.Dir(p), ".gethost-"+hex.EncodeToString(suffix)+".tmp")
+	cmd := fmt.Sprintf("mkdir -p %s && { (umask 077 && set -C && cat > %s) && chmod %o %s && mv -f %s %s || { rm -f %s; exit 1; }; }",
+		Quote(path.Dir(p)), Quote(tmp), mode.Perm(), Quote(tmp), Quote(tmp), Quote(p), Quote(tmp))
 	var buf bytes.Buffer
 	if err := s.run(ctx, cmd, bytes.NewReader(content), &buf); err != nil {
 		return fmt.Errorf("write %s: %w: %s", p, err, strings.TrimSpace(buf.String()))

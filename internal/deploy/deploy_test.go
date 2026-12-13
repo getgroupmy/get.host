@@ -98,6 +98,8 @@ func healthyDocker(uuid string) func(ctx context.Context, cmd string) (string, e
 			return uuid + "||running|Up 3 seconds\n", nil
 		case strings.Contains(cmd, "{{.LoggingDriver}}"):
 			return "json-file\n", nil
+		case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}'"):
+			return "null\n", nil // an image without labels
 		}
 		return "", nil
 	}
@@ -711,7 +713,7 @@ func TestGeneratedDockerfile(t *testing.T) {
 	if !strings.Contains(df, "COPY --from=build /app/dist /usr/share/nginx/html") {
 		t.Errorf("publish dir:\n%s", df)
 	}
-	if strings.Join(ignore, ",") != ".git,Dockerfile.gethost,Dockerfile.gethost.dockerignore,node_modules" {
+	if strings.Join(ignore, ",") != ".git,node_modules" {
 		t.Errorf("ignore: %v", ignore)
 	}
 
@@ -922,6 +924,7 @@ func TestLogWriterKeepsOrderUnderConcurrentFlush(t *testing.T) {
 type appDocker struct {
 	old, running, labels, state string
 	live                        string // ids of running containers that answer to the live name
+	image                       string // labels of the image (JSON)
 }
 
 func (f *fixture) app(cfg docker.AppConfig, d *appDocker) *store.Resource {
@@ -951,7 +954,9 @@ func (f *fixture) app(cfg docker.AppConfig, d *appDocker) *store.Resource {
 				}
 			}
 			return "", nil
-		case strings.Contains(cmd, "{{json .Config.Labels}}"):
+		case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}'") && d.image != "":
+			return d.image, nil
+		case strings.HasPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}'"):
 			return d.labels, nil
 		case strings.Contains(cmd, "{{.State.Status}}|") && d.state != "":
 			return d.state, nil

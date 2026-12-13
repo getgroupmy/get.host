@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -37,10 +38,11 @@ func (c *credentials) clean() {
 	c.Email = strings.ToLower(strings.TrimSpace(c.Email))
 }
 
-// bcrypt reads at most 72 bytes of a password.
-const passwordRule = "the password must be 8 to 72 characters long"
+// bcrypt reads at most 72 bytes of a password, and letters outside the basic Latin alphabet take
+// two to four of them.
+const passwordRule = "the password must be 8 to 72 characters long (accented and non-Latin letters count as two or more)"
 
-func validPassword(p string) bool { return len(p) >= 8 && len(p) <= 72 }
+func validPassword(p string) bool { return utf8.RuneCountInString(p) >= 8 && len(p) <= 72 }
 
 func validEmail(e string) bool {
 	at := strings.LastIndexByte(e, '@')
@@ -101,8 +103,9 @@ const (
 // signed in successfully before (see deviceID): behind a NAT or a proxy that hides addresses, many
 // people share one address, and strangers guessing passwords must not lock the owner out.
 type loginLimiter struct {
-	mu    sync.Mutex
-	fails map[string][]time.Time
+	mu      sync.Mutex
+	fails   map[string][]time.Time
+	cleared time.Time // failures before this moment were forgiven (see forgetBefore)
 }
 
 func (l *loginLimiter) recent(key string, now time.Time) []time.Time {
@@ -119,6 +122,30 @@ func (l *loginLimiter) recent(key string, now time.Time) []time.Time {
 	}
 	l.fails[key] = keep
 	return keep
+}
+
+// forgetBefore drops what was counted before t. The owner who reset a password on the command
+// line is not kept out by the guesses made before that.
+func (l *loginLimiter) forgetBefore(t time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !t.After(l.cleared) {
+		return
+	}
+	l.cleared = t
+	for key, list := range l.fails {
+		keep := list[:0]
+		for _, at := range list {
+			if at.After(t) {
+				keep = append(keep, at)
+			}
+		}
+		if len(keep) == 0 {
+			delete(l.fails, key)
+		} else {
+			l.fails[key] = keep
+		}
+	}
 }
 
 func (l *loginLimiter) blocked(key string) bool {
@@ -226,6 +253,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		u = nil
 	}
 	key := s.limiterKey(r, u)
+	if at, err := time.Parse(time.RFC3339Nano, s.Store.Setting(store.SettingPasswordReset, "")); err == nil {
+		s.limiter.forgetBefore(at)
+	}
 	if s.limiter.blocked(key) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow.Seconds())))
 		writeErr(w, 429, "too many failed attempts, try again in 15 minutes")
@@ -385,7 +415,7 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *store.Us
 		return
 	}
 	body.Name = strings.TrimSpace(body.Name)
-	if body.Name == "" || len(body.Name) > 100 {
+	if body.Name == "" || utf8.RuneCountInString(body.Name) > 100 {
 		writeErr(w, 400, "give the token a name (up to 100 characters)")
 		return
 	}
@@ -399,7 +429,11 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *store.Us
 }
 
 func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request, u *store.User) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, 404, "not found")
+		return
+	}
 	if err := s.Store.DeleteAPIToken(u.ID, id); err != nil {
 		fail(w, err)
 		return

@@ -2,6 +2,8 @@ package store
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -223,5 +225,34 @@ func TestMigrationFromFirstSchema(t *testing.T) {
 	sv, err := s.ServerByUUID("s1")
 	if err != nil || sv.HostKey != "" {
 		t.Fatalf("server after migration: %+v %v", sv, err)
+	}
+}
+
+func TestIsFailure(t *testing.T) {
+	s := open(t)
+	if _, err := s.CreateUser("a@example.com", "x", false); err != nil {
+		t.Fatal(err)
+	}
+	_, twice := s.CreateUser("a@example.com", "x", false)
+	if twice == nil {
+		t.Fatal("the same email was stored twice")
+	}
+	if IsFailure(twice) {
+		t.Errorf("a violated rule of the data counts as a database failure: %v", twice)
+	}
+	_, broken := s.DB.Exec(`INSERT INTO no_such_table VALUES (1)`)
+	if broken == nil || !IsFailure(broken) {
+		t.Errorf("a failing statement does not count as a database failure: %v", broken)
+	}
+	for _, err := range []error{nil, ErrNotFound, errors.New("the name is required")} {
+		if IsFailure(err) {
+			t.Errorf("%v counts as a database failure", err)
+		}
+	}
+	if !IsFailure(fmt.Errorf("saving: %w", sql.ErrConnDone)) {
+		t.Error("a closed connection does not count as a database failure")
+	}
+	if err := s.DeleteAPIToken(1, 12345); !errors.Is(err, ErrNotFound) {
+		t.Errorf("removing a token that is not there: %v, want ErrNotFound", err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -228,8 +229,8 @@ func resetPassword(args []string) {
 		os.Exit(2)
 	}
 	email, password := strings.ToLower(strings.TrimSpace(fs.Arg(0))), fs.Arg(1)
-	if len(password) < 8 || len(password) > 72 {
-		log.Fatal("the password must be 8 to 72 characters long")
+	if utf8.RuneCountInString(password) < 8 || len(password) > 72 {
+		log.Fatal("the password must be 8 to 72 characters long (accented and non-Latin letters count as two or more)")
 	}
 	dbPath := filepath.Join(*dataDir, "gethost.db")
 	if _, err := os.Stat(dbPath); err != nil {
@@ -252,5 +253,7 @@ func resetPassword(args []string) {
 		log.Fatal(err)
 	}
 	st.DeleteUserSessions(u.ID, "") // whoever was signed in with the old password is signed out
+	// a running GET.host forgets the failed sign-ins it counted: the new password works at once
+	st.SetSetting(store.SettingPasswordReset, time.Now().UTC().Format(time.RFC3339Nano))
 	fmt.Println("password updated for", u.Email, "— existing sessions were signed out")
 }

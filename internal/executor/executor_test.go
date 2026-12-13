@@ -321,6 +321,19 @@ func TestSSHRunWriteAndPin(t *testing.T) {
 		t.Fatalf("content %q mode %v", got, st.Mode())
 	}
 
+	// again: the file is replaced, and nothing temporary stays behind
+	if err := s.WriteFile(ctx, p, []byte("second\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = os.ReadFile(p)
+	st, _ = os.Stat(p)
+	if string(got) != "second\n" || st.Mode().Perm() != 0o644 {
+		t.Fatalf("content %q mode %v", got, st.Mode())
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(p), ".gethost-*")); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+
 	// many commands at once share the connection without exceeding the session limit
 	var wg sync.WaitGroup
 	errs := make(chan error, 30)
@@ -338,6 +351,67 @@ func TestSSHRunWriteAndPin(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Error(err)
+	}
+}
+
+// Somebody who can create files next to the target (a repository, in its checkout) must not be able
+// to say where the content is written: the temporary name is not one that can be prepared.
+func TestSSHWriteFileDoesNotWriteThroughAPreparedLink(t *testing.T) {
+	hostKey, _ := newKey(t)
+	clientSigner, clientKey := newKey(t)
+	srv := startServer(t, hostKey, clientSigner.PublicKey(), "127.0.0.1:0")
+	s := sshTo(t, srv, clientKey, "", func(k string) string { return k })
+
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "work", "Dockerfile")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// the name an earlier version wrote to first
+	if err := os.Symlink(victim, p+".gethost-tmp"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := s.WriteFile(context.Background(), p, []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := os.ReadFile(victim); string(got) != "untouched" {
+		t.Fatalf("the file behind the link was written to: %q", got)
+	}
+	if got, _ := os.ReadFile(p); string(got) != "FROM scratch\n" {
+		t.Fatalf("content %q", got)
+	}
+	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("the target is not a plain file: %v %v", fi, err)
+	}
+}
+
+// The temporary file is created, never opened: one that already exists is left alone.
+func TestSSHWriteFileCommandRefusesAnExistingTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	// the redirection used by SSH.WriteFile, aimed at a name that is taken
+	l := &Local{}
+	for _, taken := range []string{victim, link} {
+		out, err := l.Output(context.Background(), "(umask 077 && set -C && echo overwritten > "+Quote(taken)+")")
+		if err == nil {
+			t.Errorf("%s was written to: %s", taken, out)
+		}
+	}
+	if got, _ := os.ReadFile(victim); string(got) != "untouched" {
+		t.Fatalf("content %q", got)
 	}
 }
 

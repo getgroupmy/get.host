@@ -150,9 +150,16 @@ func (s *Store) APITokens(userID int64) ([]APIToken, error) {
 	return out, rows.Err()
 }
 
+// DeleteAPIToken removes one of a user's tokens, or returns ErrNotFound if the user has no such token.
 func (s *Store) DeleteAPIToken(userID, id int64) error {
-	_, err := s.DB.Exec(`DELETE FROM api_tokens WHERE id=? AND user_id=?`, id, userID)
-	return err
+	res, err := s.DB.Exec(`DELETE FROM api_tokens WHERE id=? AND user_id=?`, id, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ---------- Keys ----------

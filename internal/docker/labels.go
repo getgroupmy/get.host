@@ -5,9 +5,40 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+// RouteLabels returns the labels that make the proxy send requests for the given domains to a
+// resource: its routes (TraefikLabels) and the instance's route key.
+//
+// The proxy takes its routes from container labels, and a container also has the labels of its
+// image. Whoever writes an image — or a Dockerfile in a repository — could so add routes of their
+// own: for the address of another application, or of the dashboard. That is why the proxy looks
+// only at containers that carry the key (a value that exists once per installation and is shown
+// nowhere), and why GET.host gives the key only to containers whose image brings no proxy labels
+// (ProxyLabels).
+func RouteLabels(key, uuid string, domains []string, port int) []string {
+	routes := TraefikLabels(uuid, domains, port)
+	if len(routes) == 0 {
+		return nil
+	}
+	return append([]string{LabelRoute + "=" + key}, routes...)
+}
+
+// ProxyLabels returns the names of the labels in a set that are addressed to the proxy, sorted.
+// The proxy does not mind how they are capitalised.
+func ProxyLabels(labels map[string]string) []string {
+	var found []string
+	for k := range labels {
+		if l := strings.ToLower(k); l == "traefik" || strings.HasPrefix(l, "traefik.") {
+			found = append(found, k)
+		}
+	}
+	sort.Strings(found)
+	return found
+}
 
 // TraefikLabels builds the routing labels for a resource exposed on the given domains; port is the
 // container port.

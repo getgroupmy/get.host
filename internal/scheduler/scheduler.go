@@ -175,6 +175,7 @@ func (s *Scheduler) syncServer(parent context.Context, sv *store.Server, st *ser
 		if state == "ready" {
 			now = deploy.AggregateStatus(states[r.UUID])
 		}
+		now = deploy.RestingStatus(now, r.Status) // what was stopped on purpose has not failed
 		if now == r.Status {
 			continue
 		}

@@ -30,6 +30,9 @@ const (
 	LabelDeploy   = "host.get.deployment"
 	// LabelInit on an image asks for an init process as PID 1 (signal forwarding, zombie reaping).
 	LabelInit = "host.get.init"
+	// LabelRoute carries the instance's route key. The proxy reads the labels of a container only if
+	// it has this one with the right value (see StartProxy and RouteLabels).
+	LabelRoute = "host.get.route"
 
 	ComposeProjectLabel = "com.docker.compose.project"
 	ComposeServiceLabel = "com.docker.compose.service"
@@ -172,7 +175,11 @@ func (c *AppConfig) Validate() error {
 	default:
 		return fmt.Errorf("unknown rollout mode %q", c.Rollout)
 	}
-	if c.Source == "git" {
+	switch c.Source {
+	case "git":
+		if c.BuildPack == "image" {
+			return fmt.Errorf("an application from a git repository is built: choose the build pack auto, dockerfile, nixpacks, static or compose")
+		}
 		if c.GitURL == "" {
 			return fmt.Errorf("git repository URL is required")
 		}
@@ -182,8 +189,12 @@ func (c *AppConfig) Validate() error {
 		if !reBranch.MatchString(c.Branch) || strings.HasPrefix(c.Branch, "-") || strings.Contains(c.Branch, "..") {
 			return fmt.Errorf("invalid branch name")
 		}
-	} else if !reImage.MatchString(c.Image) {
-		return fmt.Errorf("docker image is required and must look like nginx:alpine or ghcr.io/user/app:1.2")
+	case "image":
+		if !reImage.MatchString(c.Image) {
+			return fmt.Errorf("docker image is required and must look like nginx:alpine or ghcr.io/user/app:1.2")
+		}
+	default:
+		return fmt.Errorf("unknown source %q: an application comes from \"git\" or from an \"image\"", c.Source)
 	}
 	if !validPath(strings.Trim(c.BaseDir, "/")) || !validPath(c.DockerfilePath) || !validPath(c.ComposePath) || !validPath(c.PublishDir) {
 		return fmt.Errorf("paths must be relative, stay inside the repository and use only letters, digits, spaces and . _ - / @ +")

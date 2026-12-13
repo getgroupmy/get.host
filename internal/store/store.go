@@ -12,10 +12,24 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 var ErrNotFound = errors.New("not found")
+
+// IsFailure reports whether err says that the database itself failed (a full disk, a locked or
+// damaged file) — as opposed to a request the data does not allow, such as a name that is taken.
+func IsFailure(err error) bool {
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) {
+		return true
+	}
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	const constraint = 19 // SQLITE_CONSTRAINT, the primary result code of every violated rule
+	return se.Code()&0xff != constraint
+}
 
 type Store struct{ DB *sql.DB }
 
@@ -145,6 +159,9 @@ func RandomHex(n int) string {
 func now() time.Time { return time.Now().UTC() }
 
 // ---------- Settings ----------
+
+// SettingPasswordReset holds the time of the last password reset from the command line.
+const SettingPasswordReset = "password_reset_at"
 
 func (s *Store) Setting(key, def string) string {
 	var v string

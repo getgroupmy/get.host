@@ -1,13 +1,18 @@
 # Run GET.host in Docker on a Linux server:  docker compose up -d
+# The dashboard then answers on port 8000 of the server (another port: GETHOST_ADDR below).
 services:
   gethost:
     build: .
     container_name: gethost
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # The server's own network: GET.host builds the addresses of new applications from the
+    # addresses of the machine it runs on, which it only sees this way. Linux only.
+    network_mode: host
+    init: true               # collects the helper processes GET.host starts
+    stop_grace_period: 60s   # GET.host winds down running deployments when it is stopped
+    environment:
+      GETHOST_ADDR: ":8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # the same path inside and outside: the proxy and compose projects mount files from it
       - /var/lib/gethost:/var/lib/gethost
-    extra_hosts:
-      - host.docker.internal:host-gateway

@@ -38,8 +38,10 @@ func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (
 	var out string
 	err := e.Exclusive(r.ID, func() error {
 		// the status is brought up to date before the resource is released: a deployment that
-		// starts right after sets its own
-		defer e.RefreshResourceStatus(context.Background(), r)
+		// starts right after sets its own. Containers that are down after a stop were stopped,
+		// they did not fail.
+		before := ""
+		defer func() { e.refreshStatus(context.Background(), r, before) }()
 		ex, _, err := e.ExecutorForResource(r)
 		if err != nil {
 			return err
@@ -49,6 +51,9 @@ func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (
 		out, err = ex.Output(ctx, cmd)
 		if strings.Contains(out, docker.NotDeployed) {
 			return ErrNotDeployed
+		}
+		if err == nil && action == "stop" {
+			before = "stopped"
 		}
 		return err
 	})
@@ -156,7 +161,7 @@ type ServerCheck struct {
 	Error         string `json:"error,omitempty"`
 }
 
-func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck {
+func (e *Engine) CheckServer(parent context.Context, sv *store.Server) ServerCheck {
 	res := ServerCheck{}
 	ex, err := e.ExecutorFor(sv)
 	if err != nil {
@@ -164,9 +169,13 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 		e.Store.SetServerStatus(sv.ID, "unreachable", "")
 		return res
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
 	osArch, err := ex.Output(ctx, "uname -sm")
+	if parent.Err() != nil {
+		res.Error = "the check was interrupted"
+		return res // says nothing about the server: nothing is written down
+	}
 	if err != nil {
 		res.Error = err.Error()
 		e.Store.SetServerStatus(sv.ID, "unreachable", "")
@@ -186,6 +195,10 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 	res.Nixpacks = ex.Run(ctx, "command -v nixpacks >/dev/null", nil) == nil
 	st, _ := ex.Output(ctx, docker.ProxyState())
 	res.ProxyRunning = st == "running"
+	if parent.Err() != nil {
+		res.Error = "the check was interrupted"
+		return res // what was seen is incomplete: nothing is written down
+	}
 	status := "ready"
 	if res.DockerVersion == "" {
 		status = "no-docker"
@@ -200,11 +213,30 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 }
 
 // InstallDocker installs Docker and git on a Linux server. On macOS it explains what to install.
+// ErrInstalling means Docker is being installed on the server already.
+var ErrInstalling = errors.New("Docker is already being installed on this server — wait for that to finish, then click Validate")
+
 func (e *Engine) InstallDocker(ctx context.Context, sv *store.Server, w io.Writer) error {
 	ex, err := e.ExecutorFor(sv)
 	if err != nil {
 		return err
 	}
+	// two package managers at once would fight over their lock
+	e.installMu.Lock()
+	if e.installing[sv.ID] {
+		e.installMu.Unlock()
+		return ErrInstalling
+	}
+	if e.installing == nil {
+		e.installing = map[int64]bool{}
+	}
+	e.installing[sv.ID] = true
+	e.installMu.Unlock()
+	defer func() {
+		e.installMu.Lock()
+		delete(e.installing, sv.ID)
+		e.installMu.Unlock()
+	}()
 	if ex.OS(ctx) == "darwin" {
 		fmt.Fprintln(w, "On macOS install a Docker runtime yourself, then click Validate:")
 		fmt.Fprintln(w, "  brew install --cask orbstack        # recommended on Apple silicon")
@@ -273,7 +305,12 @@ func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomai
 	ex.Output(pull, "docker pull -q "+docker.ProxyImage)
 	cancelPull()
 	driver, _ := ex.Output(ctx, "docker info --format '{{.LoggingDriver}}'")
+	key, err := e.routeKey()
+	if err != nil {
+		return err
+	}
 	cmd := docker.StartProxy(docker.ProxyOptions{
+		RouteKey:    key,
 		ACMEEmail:   e.acmeEmail(),
 		DynamicDir:  dyn,
 		HTTPPort:    atoiDefault(e.Store.Setting("proxy_http_port", "80"), 80),
@@ -536,24 +573,31 @@ func (e *Engine) pruneBackups(ex executor.Executor, r *store.Resource, cfg *dock
 		} else if i < 20 {
 			continue // keep recent failures visible; they have no file
 		}
-		e.deleteBackupFile(ex, r, b)
-		e.Store.DeleteBackup(b.ID)
+		// the record goes only with the file; what could not be removed is tried again next time
+		if e.deleteBackupFile(ex, r, b) == nil {
+			e.Store.DeleteBackup(b.ID)
+		}
 	}
 }
 
-func (e *Engine) deleteBackupFile(ex executor.Executor, r *store.Resource, b *store.Backup) {
-	if p, err := e.BackupPath(ex, r, b.Filename); err == nil {
-		ctx, cancel := cleanup()
-		defer cancel()
-		ex.Run(ctx, "rm -f "+q(p)+" "+q(p+".part"), nil)
+func (e *Engine) deleteBackupFile(ex executor.Executor, r *store.Resource, b *store.Backup) error {
+	p, err := e.BackupPath(ex, r, b.Filename)
+	if err != nil {
+		return nil // a name no backup file can have: there is nothing to remove
 	}
+	ctx, cancel := cleanup()
+	defer cancel()
+	return ex.Run(ctx, "rm -f "+q(p)+" "+q(p+".part"), nil)
 }
 
-// DeleteBackupFile removes the file of a backup from its server.
-func (e *Engine) DeleteBackupFile(r *store.Resource, b *store.Backup) {
-	if ex, _, err := e.ExecutorForResource(r); err == nil {
-		e.deleteBackupFile(ex, r, b)
+// DeleteBackupFile removes the file of a backup from its server. A file that is already gone is
+// no error; a server that cannot be asked is.
+func (e *Engine) DeleteBackupFile(r *store.Resource, b *store.Backup) error {
+	ex, _, err := e.ExecutorForResource(r)
+	if err != nil {
+		return err
 	}
+	return e.deleteBackupFile(ex, r, b)
 }
 
 // Restore loads a backup into the database, replacing its current content. No deployment or other
@@ -572,7 +616,11 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 	defer e.endDBJob(r.ID)
 	var out string
 	err = e.Exclusive(r.ID, func() error {
-		defer e.RefreshResourceStatus(context.Background(), r) // before the resource is released
+		before := ""
+		if cur, err := e.Store.ResourceByID(r.ID); err == nil {
+			before = cur.Status
+		}
+		defer func() { e.refreshStatus(context.Background(), r, before) }() // before the resource is released
 		ex, _, err := e.ExecutorForResource(r)
 		if err != nil {
 			return err

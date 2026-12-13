@@ -1,19 +1,36 @@
 #!/bin/bash
 # Installs GET.host on macOS (Apple silicon, e.g. Mac mini M4 Pro) as a launchd agent.
-# Run from a checkout of the repository:  ./scripts/install-macos.sh
+# Run from a checkout of the repository, and again after "git pull" to update:
+#   ./scripts/install-macos.sh
+#   GETHOST_PORT=9000 GETHOST_HOME=/Volumes/Data/gethost ./scripts/install-macos.sh
 set -euo pipefail
 
 LABEL="host.get.gethost"
-PREFIX="${GETHOST_HOME:-$HOME/.gethost}"
-PORT="${GETHOST_PORT:-8000}"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin:$HOME/.orbstack/bin:$HOME/.docker/bin:$PATH"
 
 say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m  %s\n' "$*"; }
 
 [ "$(uname -s)" = "Darwin" ] || { echo "This installer is for macOS. Use scripts/install-linux.sh on Linux."; exit 1; }
+if [ "$(id -u)" = 0 ]; then
+  echo "Run this script without sudo, as the user who is logged in at the Mac: GET.host runs in that"
+  echo "user's session, next to OrbStack or Docker Desktop, and keeps its files in that user's home."
+  exit 1
+fi
+
+# An update keeps the folder and the port of the installed GET.host, unless others are asked for.
+installed() {
+  [ -f "$PLIST" ] || return 0
+  sed -n "/<string>$1<\/string>/{s|.*<string>$1</string><string>\(.*\)</string>.*|\1|p;q;}" "$PLIST"
+}
+PREFIX="${GETHOST_HOME:-$(installed -data)}"
+PREFIX="${PREFIX:-$HOME/.gethost}"
+PORT="${GETHOST_PORT:-$(installed -addr)}"
+PORT="${PORT##*:}"
+PORT="${PORT:-8000}"
+case "$PORT" in *[!0-9]*) echo "GETHOST_PORT must be a port number, not \"$PORT\""; exit 1 ;; esac
 [ "$(uname -m)" = "arm64" ] || warn "Not an Apple silicon Mac — continuing anyway."
 
 if ! command -v brew >/dev/null; then
@@ -74,7 +91,7 @@ cat > "$PLIST" <<PL
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$HOME/.docker/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key><string>$HOME</string>
   </dict>
   <key>RunAtLoad</key><true/>
@@ -98,7 +115,12 @@ if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
     sleep 1
   done
 fi
-launchctl bootstrap "$DOMAIN" "$PLIST"
+if ! launchctl bootstrap "$DOMAIN" "$PLIST"; then
+  warn "launchd did not take the agent."
+  echo "    GET.host starts in the login session of this user. If nobody is logged in at the Mac's"
+  echo "    screen (you are connected over SSH only), log in there and run this script again."
+  exit 1
+fi
 
 IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo localhost)"
 started=""
