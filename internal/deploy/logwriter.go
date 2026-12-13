@@ -1,33 +1,57 @@
 package deploy
 
 import (
+	"bytes"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/getgroupmy/get.host/internal/store"
 )
 
-// logWriter buffers deployment output and flushes it to the database periodically,
-// masking secret values on the way.
-type logWriter struct {
-	s       *store.Store
-	id      int64
-	mu      sync.Mutex
-	buf     strings.Builder
-	secrets []string
-	done    chan struct{}
-	once    sync.Once
-	total   int
+// logSink receives finished pieces of a deployment log.
+type logSink interface {
+	AppendDeploymentLog(id int64, text string)
 }
 
-const maxLogBytes = 4 << 20
+// logWriter collects deployment output, masks secrets and stores the log in chunks of whole lines,
+// so readers can follow it with a cursor.
+type logWriter struct {
+	sink logSink
+	id   int64
 
-func newLogWriter(s *store.Store, id int64) *logWriter {
-	w := &logWriter{s: s, id: id, done: make(chan struct{})}
+	mu      sync.Mutex
+	partial []byte          // output after the last newline
+	ready   strings.Builder // complete, masked lines waiting to be stored
+	secrets []string
+	total   int
+	capped  bool
+	closed  bool
+
+	flushMu sync.Mutex // one flush at a time, so chunks are stored in order
+	done    chan struct{}
+	once    sync.Once
+}
+
+const (
+	maxLogBytes   = 4 << 20 // command output kept per deployment
+	maxLineBytes  = 16 << 10
+	minSecretLen  = 6 // shorter values would mask ordinary words
+	maxCmdDisplay = 600
+	redacted      = "********"
+)
+
+// credentials in URLs (https://user:token@host/…) are masked even when they were not registered
+var urlCredentials = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]*):[^/\s@'"]+@`)
+
+func newLogWriter(sink logSink, id int64) *logWriter {
+	w := &logWriter{sink: sink, id: id, done: make(chan struct{})}
 	go func() {
-		t := time.NewTicker(700 * time.Millisecond)
+		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
@@ -41,53 +65,161 @@ func newLogWriter(s *store.Store, id int64) *logWriter {
 	return w
 }
 
+var _ logSink = (*store.Store)(nil)
+
+// Redact masks a secret value in everything logged from now on. Multi-line secrets
+// (private keys, certificates) are masked line by line.
 func (w *logWriter) Redact(secret string) {
 	w.mu.Lock()
-	w.secrets = append(w.secrets, secret)
-	w.mu.Unlock()
+	defer w.mu.Unlock()
+	for _, part := range strings.Split(secret, "\n") {
+		part = strings.TrimSpace(part)
+		if len(part) < minSecretLen {
+			continue
+		}
+		dup := false
+		for _, s := range w.secrets {
+			if s == part {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			w.secrets = append(w.secrets, part)
+		}
+	}
+	// longest first: a secret that contains another one must be masked as a whole
+	sort.SliceStable(w.secrets, func(i, j int) bool { return len(w.secrets[i]) > len(w.secrets[j]) })
 }
 
+// mask must be called with w.mu held.
+func (w *logWriter) mask(line string) string {
+	for _, s := range w.secrets {
+		if strings.Contains(line, s) {
+			line = strings.ReplaceAll(line, s, redacted)
+		}
+	}
+	if strings.Contains(line, "://") {
+		line = urlCredentials.ReplaceAllString(line, "${1}:"+redacted+"@")
+	}
+	return line
+}
+
+// Write accepts raw command output.
 func (w *logWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.total < maxLogBytes {
-		w.buf.Write(p)
-		w.total += len(p)
-		if w.total >= maxLogBytes {
-			w.buf.WriteString("\n[gethost] log truncated (4 MB limit)\n")
+	if w.closed {
+		return len(p), nil
+	}
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			break
 		}
+		w.addLine(string(w.partial[:i]), false)
+		w.partial = w.partial[i+1:]
+	}
+	// a very long line without a newline (progress output): cut at a character boundary
+	for len(w.partial) > maxLineBytes {
+		cut := maxLineBytes
+		for cut > maxLineBytes-utf8.UTFMax && !utf8.RuneStart(w.partial[cut]) {
+			cut--
+		}
+		w.addLine(string(w.partial[:cut]), false)
+		w.partial = w.partial[cut:]
+	}
+	if len(w.partial) == 0 {
+		w.partial = nil // release the backing array
 	}
 	return len(p), nil
 }
 
-func (w *logWriter) Logf(format string, args ...any) {
-	fmt.Fprintf(w, "[%s] %s\n", time.Now().UTC().Format("15:04:05"), fmt.Sprintf(format, args...))
+// addLine normalises, masks and queues one line. Status lines (always=true) are never dropped by the size cap.
+func (w *logWriter) addLine(line string, always bool) {
+	line = strings.TrimRight(line, "\r")
+	if i := strings.LastIndexByte(line, '\r'); i >= 0 {
+		line = line[i+1:] // a progress bar redrawn in place: keep its final state
+	}
+	if !utf8.ValidString(line) {
+		line = strings.ToValidUTF8(line, "�")
+	}
+	line = w.mask(line)
+	if !always {
+		if w.capped {
+			return
+		}
+		if w.total+len(line)+1 > maxLogBytes {
+			w.capped = true
+			w.ready.WriteString("[gethost] output truncated: this deployment logged more than 4 MB\n")
+			return
+		}
+		w.total += len(line) + 1
+	}
+	w.ready.WriteString(line)
+	w.ready.WriteByte('\n')
 }
 
-// Cmd logs a command line before running it (secrets are redacted on flush).
-func (w *logWriter) Cmd(c string) {
-	if len(c) > 600 {
-		c = c[:600] + " …"
+func (w *logWriter) status(text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
 	}
-	fmt.Fprintf(w, "$ %s\n", c)
+	if len(w.partial) > 0 { // finish the line a command left open
+		w.addLine(string(w.partial), false)
+		w.partial = nil
+	}
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		w.addLine(line, true)
+	}
+}
+
+// Logf adds a timestamped status line (server-local time).
+func (w *logWriter) Logf(format string, args ...any) {
+	w.status("[" + time.Now().Format("15:04:05") + "] " + fmt.Sprintf(format, args...))
+}
+
+// Cmd logs a command line before it runs. Secrets are masked before the line is shortened,
+// so a secret can never be cut in half and slip through.
+func (w *logWriter) Cmd(c string) {
+	w.mu.Lock()
+	c = w.mask(strings.ReplaceAll(c, "\n", " "))
+	w.mu.Unlock()
+	if len(c) > maxCmdDisplay {
+		cut := maxCmdDisplay
+		for cut > 0 && !utf8.RuneStart(c[cut]) {
+			cut--
+		}
+		c = c[:cut] + " …"
+	}
+	w.status("$ " + c)
 }
 
 func (w *logWriter) flush() {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 	w.mu.Lock()
-	text := w.buf.String()
-	w.buf.Reset()
-	secrets := w.secrets
+	text := w.ready.String()
+	w.ready.Reset()
 	w.mu.Unlock()
-	if text == "" {
-		return
+	if text != "" {
+		w.sink.AppendDeploymentLog(w.id, text)
 	}
-	for _, s := range secrets {
-		text = strings.ReplaceAll(text, s, "********")
-	}
-	w.s.AppendDeploymentLog(w.id, text)
 }
 
+// Close stores what is left. Later writes are ignored.
 func (w *logWriter) Close() {
-	w.once.Do(func() { close(w.done) })
+	w.once.Do(func() {
+		close(w.done)
+		w.mu.Lock()
+		if len(w.partial) > 0 {
+			w.addLine(string(w.partial), false)
+			w.partial = nil
+		}
+		w.closed = true
+		w.mu.Unlock()
+	})
 	w.flush()
 }

@@ -2,11 +2,11 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"os"
+	"log"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,75 +28,98 @@ func isCompose(r *store.Resource) bool {
 	return false
 }
 
-func labelFilter(r *store.Resource) string {
-	return fmt.Sprintf("--filter label=%s=%s", docker.LabelResource, r.UUID)
-}
-
-// Action performs start | stop | restart on a resource's containers.
+// Action performs start | stop | restart on a resource's containers. It returns ErrBusy while a
+// deployment runs and ErrNotDeployed when there is nothing to start.
 func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (string, error) {
-	ex, _, err := e.ExecutorForResource(r)
-	if err != nil {
-		return "", err
-	}
-	var cmd string
-	if isCompose(r) {
-		switch action {
-		case "start", "stop", "restart":
-			cmd = fmt.Sprintf("docker compose -p %s %s", docker.ContainerName(r.UUID), action)
-		}
-	} else {
-		ids := fmt.Sprintf("$(docker ps -aq %s)", labelFilter(r))
-		switch action {
-		case "start":
-			cmd = "ids=" + ids + `; if [ -z "$ids" ]; then echo "nothing deployed yet"; exit 3; fi; docker start $ids`
-		case "stop":
-			cmd = "ids=" + ids + `; [ -z "$ids" ] || docker stop $ids`
-		case "restart":
-			cmd = "ids=" + ids + `; if [ -z "$ids" ]; then echo "nothing deployed yet"; exit 3; fi; docker restart $ids`
-		}
-	}
+	cmd := docker.ActionCommand(r.UUID, action)
 	if cmd == "" {
 		return "", fmt.Errorf("unknown action %q", action)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	out, err := ex.Output(ctx, cmd)
-	e.RefreshResourceStatus(context.Background(), r)
+	var out string
+	err := e.Exclusive(r.ID, func() error {
+		ex, _, err := e.ExecutorForResource(r)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		out, err = ex.Output(ctx, cmd)
+		if strings.Contains(out, docker.NotDeployed) {
+			return ErrNotDeployed
+		}
+		return err
+	})
+	if !errors.Is(err, ErrBusy) {
+		e.RefreshResourceStatus(context.Background(), r)
+	}
 	return out, err
 }
 
-// Remove deletes containers (and optionally volumes and images) belonging to a resource.
-func (e *Engine) Remove(ctx context.Context, r *store.Resource, volumes bool) error {
+// CleanupError means the containers or files of a resource could not be removed from its server.
+type CleanupError struct{ Err error }
+
+func (c *CleanupError) Error() string { return c.Err.Error() }
+func (c *CleanupError) Unwrap() error { return c.Err }
+
+// Delete removes a resource: it cancels its deployments, deletes its containers (and, if asked, its
+// data) and finally the database record. Nothing can start a deployment for it in between.
+// When the clean-up on the server fails, the record stays and a *CleanupError is returned — unless
+// force is set, which deletes the record regardless (for servers that no longer exist).
+func (e *Engine) Delete(ctx context.Context, r *store.Resource, volumes, force bool) error {
+	e.CancelResource(ctx, r.ID)
+	return e.Exclusive(r.ID, func() error {
+		if err := e.remove(ctx, r, volumes); err != nil && !force {
+			return &CleanupError{err}
+		}
+		return e.Store.DeleteResource(r.ID)
+	})
+}
+
+// remove deletes containers, networks and images of a resource and, with volumes, all of its data.
+// Without volumes, everything the containers wrote stays: named volumes, backups, and the files in
+// the project directory of a compose project.
+func (e *Engine) remove(ctx context.Context, r *store.Resource, volumes bool) error {
 	ex, _, err := e.ExecutorForResource(r)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	name := docker.ContainerName(r.UUID)
-	var cmds []string
-	if isCompose(r) {
-		v := ""
-		if volumes {
-			v = " -v"
+	cmds := docker.RemoveCommands(r.UUID, volumes)
+	base := ex.BaseDir()
+	areas := []string{"databases"}
+	if volumes {
+		areas = append(areas, "apps", "services", "backups")
+	}
+	for _, area := range areas {
+		dir, err := areaDir(base, area, r.UUID)
+		if err != nil {
+			return err
 		}
-		cmds = append(cmds, fmt.Sprintf("docker compose -p %s down --remove-orphans%s", name, v))
+		cmds = append(cmds, "rm -rf "+q(dir))
 	}
-	cmds = append(cmds, fmt.Sprintf("ids=$(docker ps -aq %s); [ -z \"$ids\" ] || docker rm -f $ids", labelFilter(r)))
-	if volumes {
-		cmds = append(cmds, fmt.Sprintf("vols=$(docker volume ls -q | grep '^%s-'); [ -z \"$vols\" ] || docker volume rm $vols", name))
-	}
-	cmds = append(cmds,
-		fmt.Sprintf("imgs=$(docker images -q %s | sort -u); [ -z \"$imgs\" ] || docker rmi -f $imgs", q(name)),
-		"rm -rf "+q(path.Join(ex.BaseDir(), "services", r.UUID))+" "+q(path.Join(ex.BaseDir(), "apps", r.UUID)),
-	)
-	if volumes {
-		cmds = append(cmds, "rm -rf "+q(path.Join(ex.BaseDir(), "backups", r.UUID)))
+	if !volumes {
+		// keep data, drop only what GET.host generated (the directories go if nothing else is in them)
+		for _, area := range []string{"apps", "services"} {
+			dir, err := areaDir(base, area, r.UUID)
+			if err != nil {
+				return err
+			}
+			gen := []string{"compose.env", "compose.override.yml", "compose.resolved.json", "docker-compose.gethost.yml", ".gethost.env", ".gethost.runtime.env"}
+			if area == "services" {
+				gen = append(gen, "docker-compose.yml")
+			}
+			var files []string
+			for _, f := range gen {
+				files = append(files, q(path.Join(dir, f)))
+			}
+			cmds = append(cmds, fmt.Sprintf("rm -f %s; rmdir %s 2>/dev/null || true", strings.Join(files, " "), q(dir)))
+		}
 	}
 	var errs []string
 	for _, c := range cmds {
 		if out, err := ex.Output(ctx, c); err != nil {
-			errs = append(errs, out)
+			errs = append(errs, firstLine(out, err))
 		}
 	}
 	if len(errs) > 0 {
@@ -116,13 +139,7 @@ func (e *Engine) Logs(ctx context.Context, r *store.Resource, tail int, w io.Wri
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var cmd string
-	if isCompose(r) {
-		cmd = fmt.Sprintf("docker compose -p %s logs --no-color --timestamps --tail %d 2>&1", docker.ContainerName(r.UUID), tail)
-	} else {
-		cmd = fmt.Sprintf("c=$(docker ps -a %s --format '{{.Names}}' | head -n1); if [ -z \"$c\" ]; then echo 'No container found — deploy first.'; else docker logs --timestamps --tail %d \"$c\" 2>&1; fi", labelFilter(r), tail)
-	}
-	return ex.Run(ctx, cmd, w)
+	return ex.Run(ctx, docker.LogsCommand(r.UUID, tail, isCompose(r)), w)
 }
 
 // ---------------- servers ----------------
@@ -147,7 +164,7 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 		e.Store.SetServerStatus(sv.ID, "unreachable", "")
 		return res
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	osArch, err := ex.Output(ctx, "uname -sm")
 	if err != nil {
@@ -161,13 +178,13 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 	}
 	res.DockerVersion, err = ex.Output(ctx, "docker version --format '{{.Server.Version}}'")
 	if err != nil {
-		res.Error = "Docker is not running or not installed: " + res.DockerVersion
+		res.Error = "Docker is not running, not installed, or this user may not use it: " + firstLine(res.DockerVersion, err)
 		res.DockerVersion = ""
 	}
 	res.Compose, _ = ex.Output(ctx, "docker compose version --short 2>/dev/null")
 	res.Git = ex.Run(ctx, "command -v git >/dev/null", nil) == nil
 	res.Nixpacks = ex.Run(ctx, "command -v nixpacks >/dev/null", nil) == nil
-	st, _ := ex.Output(ctx, "docker inspect -f '{{.State.Status}}' "+docker.ProxyContainer+" 2>/dev/null")
+	st, _ := ex.Output(ctx, docker.ProxyState())
 	res.ProxyRunning = st == "running"
 	status := "ready"
 	if res.DockerVersion == "" {
@@ -182,7 +199,7 @@ func (e *Engine) CheckServer(ctx context.Context, sv *store.Server) ServerCheck 
 	return res
 }
 
-// InstallDocker installs Docker on a remote Linux server. On macOS it explains what to install.
+// InstallDocker installs Docker and git on a Linux server. On macOS it explains what to install.
 func (e *Engine) InstallDocker(ctx context.Context, sv *store.Server, w io.Writer) error {
 	ex, err := e.ExecutorFor(sv)
 	if err != nil {
@@ -197,12 +214,44 @@ func (e *Engine) InstallDocker(ctx context.Context, sv *store.Server, w io.Write
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	sudo := ""
-	if sv.User != "root" {
-		sudo = "sudo "
+	// sudo -n: fail instead of waiting for a password nobody can type
+	return ex.Run(ctx, `SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"; `+
+		`command -v docker >/dev/null || { curl -fsSL https://get.docker.com | $SUDO sh; } || exit 1; `+
+		`$SUDO systemctl enable --now docker 2>/dev/null || true; `+
+		`command -v git >/dev/null || { $SUDO apt-get update -y && $SUDO apt-get install -y git; } || true; `+
+		`docker version`, w)
+}
+
+// acmeEmail returns the contact address for Let's Encrypt: the configured one, else the first
+// administrator's — unless that is a placeholder, which Let's Encrypt would reject.
+func (e *Engine) acmeEmail() string {
+	if v := strings.TrimSpace(e.Store.Setting("acme_email", "")); v != "" {
+		return v
 	}
-	return ex.Run(ctx, "command -v docker >/dev/null || (curl -fsSL https://get.docker.com | "+sudo+"sh); "+
-		sudo+"systemctl enable --now docker 2>/dev/null || true; command -v git >/dev/null || ("+sudo+"apt-get update -y && "+sudo+"apt-get install -y git) || true; docker version", w)
+	users, _ := e.Store.Users()
+	for _, u := range users {
+		if u.IsAdmin && realEmail(u.Email) {
+			return u.Email
+		}
+	}
+	return ""
+}
+
+func realEmail(a string) bool {
+	at := strings.LastIndexByte(a, '@')
+	if at < 1 {
+		return false
+	}
+	host := strings.ToLower(a[at+1:])
+	if !strings.Contains(host, ".") {
+		return false
+	}
+	for _, placeholder := range []string{"example.com", "example.org", "example.net", "example", "local", "localhost", "test", "invalid", "lan", "internal"} {
+		if host == placeholder || strings.HasSuffix(host, "."+placeholder) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomain string, instancePort int) error {
@@ -210,35 +259,56 @@ func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomai
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	dyn := path.Join(ex.BaseDir(), "proxy", "dynamic")
 	if sv.IsLocal {
-		if err := ex.WriteFile(ctx, path.Join(dyn, "gethost.yml"), []byte(docker.InstanceRoute(instanceDomain, instancePort)), 0o644); err != nil {
+		if err := e.WriteInstanceRoute(instanceDomain, instancePort); err != nil {
 			return err
 		}
 	}
+	// Fixes for the proxy arrive as patch releases under the same tag. Without a registry in reach
+	// (offline, rate limited) the image already on the server is used.
+	pull, cancelPull := context.WithTimeout(ctx, 2*time.Minute)
+	ex.Output(pull, "docker pull -q "+docker.ProxyImage)
+	cancelPull()
+	driver, _ := ex.Output(ctx, "docker info --format '{{.LoggingDriver}}'")
 	cmd := docker.StartProxy(docker.ProxyOptions{
-		ACMEEmail:  e.Store.Setting("acme_email", ""),
-		DynamicDir: dyn,
-		HTTPPort:   atoiDefault(e.Store.Setting("proxy_http_port", "80"), 80),
-		HTTPSPort:  atoiDefault(e.Store.Setting("proxy_https_port", "443"), 443),
+		ACMEEmail:   e.acmeEmail(),
+		DynamicDir:  dyn,
+		HTTPPort:    atoiDefault(e.Store.Setting("proxy_http_port", "80"), 80),
+		HTTPSPort:   atoiDefault(e.Store.Setting("proxy_https_port", "443"), 443),
+		LogRotation: docker.SupportsLogRotation(driver),
 	})
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	out, err := ex.Output(ctx, cmd)
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, out)
+	if out, err := ex.Output(ctx, docker.PrivateDir(ex.BaseDir())+" && "+cmd); err != nil {
+		e.Store.SetProxyStatus(sv.ID, "stopped")
+		return fmt.Errorf("could not start the proxy: %s", firstLine(lastLine(out), err))
+	}
+	// a wrong flag or a missing socket makes Traefik exit right away: look again before reporting success
+	sleep(ctx, 2*time.Second)
+	if st, _ := ex.Output(ctx, docker.ProxyState()); st != "running" {
+		logs, _ := ex.Output(ctx, "docker logs --tail 15 "+docker.ProxyContainer+" 2>&1")
+		e.Store.SetProxyStatus(sv.ID, "stopped")
+		return fmt.Errorf("the proxy stopped right after starting: %s", logs)
 	}
 	e.Store.SetProxyStatus(sv.ID, "running")
 	return nil
 }
 
-// WriteInstanceRoute refreshes the dashboard route on the local proxy (if it runs).
-func (e *Engine) WriteInstanceRoute(instanceDomain string, port int) error {
-	p := filepath.Join(e.DataDir, "proxy", "dynamic", "gethost.yml")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		return s[i+1:]
 	}
-	return os.WriteFile(p, []byte(docker.InstanceRoute(instanceDomain, port)), 0o644)
+	return s
+}
+
+// WriteInstanceRoute refreshes the dashboard route on the local proxy. The file carries the secret
+// the proxy presents to GET.host (see docker.ProxyHeader), so only the owner may read it.
+func (e *Engine) WriteInstanceRoute(instanceDomain string, port int) error {
+	l := &executor.Local{Base: e.DataDir}
+	route := docker.InstanceRoute(instanceDomain, port, e.Store.Setting("proxy_secret", ""))
+	return l.WriteFile(context.Background(), path.Join(e.DataDir, "proxy", "dynamic", "gethost.yml"), []byte(route), 0o600)
 }
 
 func (e *Engine) StopProxy(ctx context.Context, sv *store.Server) error {
@@ -246,9 +316,18 @@ func (e *Engine) StopProxy(ctx context.Context, sv *store.Server) error {
 	if err != nil {
 		return err
 	}
-	_, err = ex.Output(ctx, docker.StopProxy())
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if st, _ := ex.Output(ctx, docker.ProxyState()); st == "" {
+		e.Store.SetProxyStatus(sv.ID, "stopped")
+		return nil // nothing to stop
+	}
+	out, err := ex.Output(ctx, docker.StopProxy())
+	if err != nil {
+		return fmt.Errorf("could not stop the proxy: %s", firstLine(out, err))
+	}
 	e.Store.SetProxyStatus(sv.ID, "stopped")
-	return err
+	return nil
 }
 
 type ContainerStat struct {
@@ -284,7 +363,7 @@ func (e *Engine) Metrics(ctx context.Context, sv *store.Server) (*ServerMetrics,
 			m.Containers = append(m.Containers, ContainerStat{p[0], p[1], p[2], p[3], p[4]})
 		}
 	}
-	m.Disk, _ = ex.Output(ctx, "df -h "+q(ex.BaseDir())+" 2>/dev/null | tail -1 || df -h / | tail -1")
+	m.Disk, _ = ex.Output(ctx, "{ df -h "+q(ex.BaseDir())+" 2>/dev/null || df -h /; } | tail -1")
 	m.Load, _ = ex.Output(ctx, "uptime")
 	m.Memory, _ = ex.Output(ctx, "docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes RAM available to Docker'")
 	if f := strings.Fields(m.Memory); len(f) > 4 {
@@ -295,7 +374,10 @@ func (e *Engine) Metrics(ctx context.Context, sv *store.Server) (*ServerMetrics,
 	return m, nil
 }
 
-// Cleanup prunes unused images, build cache and stopped helper containers.
+// Cleanup frees disk space without touching anything that is still useful: it removes dangling images
+// (left behind when a tag moves to a newer build), build cache older than a day and build directories
+// of deployments that were interrupted. Tagged images — the builds kept for rollbacks, and whatever
+// else is on the machine — are not touched.
 func (e *Engine) Cleanup(ctx context.Context, sv *store.Server, w io.Writer) error {
 	ex, err := e.ExecutorFor(sv)
 	if err != nil {
@@ -303,61 +385,132 @@ func (e *Engine) Cleanup(ctx context.Context, sv *store.Server, w io.Writer) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	return ex.Run(ctx, "docker image prune -af --filter 'until=24h' && docker builder prune -af --filter 'until=24h' && rm -rf "+q(path.Join(ex.BaseDir(), "builds"))+"/*", w)
+	if err := ex.Run(ctx, "echo 'Removing dangling images…'; docker image prune -f", w); err != nil {
+		return err
+	}
+	if e.serverBusy(sv.ID) {
+		fmt.Fprintln(w, "A deployment is running on this server: build cache and build directories are left alone. Run the clean-up again later.")
+		return nil
+	}
+	if err := ex.Run(ctx, "echo 'Removing build cache older than 24 hours…'; docker builder prune -f --filter until=24h", w); err != nil {
+		return err
+	}
+	builds, err := areaDir(ex.BaseDir(), "builds", "x")
+	if err != nil {
+		return err
+	}
+	builds = path.Dir(builds)
+	return ex.Run(ctx, fmt.Sprintf("echo 'Removing leftover build directories…'; [ ! -d %[1]s ] || find %[1]s -mindepth 1 -maxdepth 1 -mmin +120 -exec rm -rf {} +; echo Done.", q(builds)), w)
 }
 
 // ---------------- backups ----------------
 
-func (e *Engine) Backup(ctx context.Context, r *store.Resource) (*store.Backup, error) {
+// ErrBackupRunning means the database already has a backup or restore in progress.
+var ErrBackupRunning = errors.New("a backup or restore is already running for this database")
+
+func (e *Engine) beginDBJob(resourceID int64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.dbJobs[resourceID] {
+		return false
+	}
+	e.dbJobs[resourceID] = true
+	return true
+}
+
+func (e *Engine) endDBJob(resourceID int64) {
+	e.mu.Lock()
+	delete(e.dbJobs, resourceID)
+	e.mu.Unlock()
+}
+
+// StartBackup records a backup and runs the dump in the background. The returned backup has status
+// "running"; it changes to "success" or "failed" when the dump ends.
+func (e *Engine) StartBackup(r *store.Resource) (*store.Backup, error) {
+	if r.Kind != store.KindDatabase {
+		return nil, errors.New("only databases can be backed up")
+	}
 	cfg, err := docker.ParseDB(r.Config)
 	if err != nil {
 		return nil, err
 	}
-	ex, _, err := e.ExecutorForResource(r)
-	if err != nil {
-		return nil, err
+	if _, ok := docker.EngineByID(cfg.Engine); !ok {
+		return nil, fmt.Errorf("unknown database engine %q", cfg.Engine)
 	}
-	ext := ".sql.gz"
-	switch cfg.Engine {
-	case "mongodb":
-		ext = ".archive.gz"
-	case "redis", "valkey":
-		ext = ".rdb.gz"
+	if !e.beginDBJob(r.ID) {
+		return nil, ErrBackupRunning
 	}
-	fname := time.Now().UTC().Format("20060102-150405") + ext
+	fname := time.Now().UTC().Format("20060102-150405") + "-" + store.RandomHex(2) + docker.BackupExtension(cfg.Engine)
 	b, err := e.Store.CreateBackup(r.ID, fname)
 	if err != nil {
+		e.endDBJob(r.ID)
 		return nil, err
 	}
-	dest := e.BackupPath(ex, r, fname)
+	e.background(func(ctx context.Context) {
+		defer e.endDBJob(r.ID)
+		err := e.runBackup(ctx, r, cfg, b)
+		if e.Notifier == nil || ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Printf("backup of %s failed: %v", r.Name, err)
+			e.Notifier.Notify("backup_failed", "Backup of "+r.Name+" failed", err.Error())
+		} else {
+			e.Notifier.Notify("backup_success", "Backup of "+r.Name+" finished", b.Filename)
+		}
+	})
+	return b, nil
+}
+
+func (e *Engine) runBackup(ctx context.Context, r *store.Resource, cfg *docker.DatabaseConfig, b *store.Backup) error {
+	fail := func(err error) error {
+		msg := redactAll(err.Error(), cfg.Password, cfg.RootPassword)
+		e.Store.FinishBackup(b.ID, "failed", msg, 0)
+		return errors.New(msg)
+	}
+	ex, _, err := e.ExecutorForResource(r)
+	if err != nil {
+		return fail(err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 	defer cancel()
-	out, err := ex.Output(ctx, docker.BackupCommand(r.UUID, cfg, dest))
+	dest, err := e.BackupPath(ex, r, b.Filename)
 	if err != nil {
-		e.Store.FinishBackup(b.ID, "failed", redactAll(out, cfg.Password, cfg.RootPassword), 0)
-		ex.Run(context.Background(), "rm -f "+q(dest), nil)
-		b.Status = "failed"
-		return b, fmt.Errorf("backup failed: %s", redactAll(out, cfg.Password, cfg.RootPassword))
+		return fail(err)
+	}
+	if _, err := ex.Output(ctx, docker.BackupCommand(r.UUID, cfg, dest)); err != nil {
+		c, cancel := cleanup()
+		ex.Run(c, "rm -f "+q(dest+".part"), nil)
+		cancel()
+		if ctx.Err() != nil {
+			return fail(errors.New("interrupted"))
+		}
+		return fail(err)
 	}
 	sizeStr, _ := ex.Output(ctx, "wc -c < "+q(dest))
 	size, _ := strconv.ParseInt(strings.TrimSpace(sizeStr), 10, 64)
 	e.Store.FinishBackup(b.ID, "success", "", size)
 	b.Status, b.Size = "success", size
 	e.pruneBackups(ex, r, cfg)
-	return b, nil
+	return nil
 }
 
 func redactAll(s string, secrets ...string) string {
 	for _, x := range secrets {
-		if x != "" {
-			s = strings.ReplaceAll(s, x, "********")
+		if len(x) >= minSecretLen {
+			s = strings.ReplaceAll(s, x, redacted)
 		}
 	}
 	return s
 }
 
-func (e *Engine) BackupPath(ex executor.Executor, r *store.Resource, fname string) string {
-	return path.Join(ex.BaseDir(), "backups", r.UUID, path.Base(fname))
+// BackupPath is where a backup file lives on the database's server.
+func (e *Engine) BackupPath(ex executor.Executor, r *store.Resource, fname string) (string, error) {
+	dir, err := areaDir(ex.BaseDir(), "backups", r.UUID)
+	if err != nil {
+		return "", err
+	}
+	return path.Join(dir, path.Base(fname)), nil
 }
 
 func (e *Engine) pruneBackups(ex executor.Executor, r *store.Resource, cfg *docker.DatabaseConfig) {
@@ -365,58 +518,139 @@ func (e *Engine) pruneBackups(ex executor.Executor, r *store.Resource, cfg *dock
 	if keep <= 0 {
 		keep = 7
 	}
-	list, err := e.Store.Backups(r.ID)
+	list, err := e.Store.Backups(r.ID) // newest first
 	if err != nil {
 		return
 	}
 	n := 0
-	for _, b := range list {
-		if b.Status != "success" {
+	for i := range list {
+		b := &list[i]
+		if b.Status == "running" {
 			continue
 		}
-		n++
-		if n > keep {
-			ex.Run(context.Background(), "rm -f "+q(e.BackupPath(ex, r, b.Filename)), nil)
-			e.Store.DeleteBackup(b.ID)
+		if b.Status == "success" {
+			n++
+			if n <= keep {
+				continue
+			}
+		} else if i < 20 {
+			continue // keep recent failures visible; they have no file
 		}
+		e.deleteBackupFile(ex, r, b)
+		e.Store.DeleteBackup(b.ID)
 	}
 }
 
+func (e *Engine) deleteBackupFile(ex executor.Executor, r *store.Resource, b *store.Backup) {
+	if p, err := e.BackupPath(ex, r, b.Filename); err == nil {
+		ctx, cancel := cleanup()
+		defer cancel()
+		ex.Run(ctx, "rm -f "+q(p)+" "+q(p+".part"), nil)
+	}
+}
+
+// DeleteBackupFile removes the file of a backup from its server.
+func (e *Engine) DeleteBackupFile(r *store.Resource, b *store.Backup) {
+	if ex, _, err := e.ExecutorForResource(r); err == nil {
+		e.deleteBackupFile(ex, r, b)
+	}
+}
+
+// Restore loads a backup into the database, replacing its current content. No deployment or other
+// backup runs for the database meanwhile.
 func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup) (string, error) {
 	cfg, err := docker.ParseDB(r.Config)
 	if err != nil {
 		return "", err
 	}
+	if b.Status != "success" {
+		return "", errors.New("only a finished backup can be restored")
+	}
+	if !e.beginDBJob(r.ID) {
+		return "", ErrBackupRunning
+	}
+	defer e.endDBJob(r.ID)
+	var out string
+	err = e.Exclusive(r.ID, func() error {
+		ex, _, err := e.ExecutorForResource(r)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+		defer cancel()
+		src, err := e.backupFile(ctx, ex, r, b)
+		if err != nil {
+			return err
+		}
+		name := docker.ContainerName(r.UUID)
+		if cmd := docker.RestoreCommand(r.UUID, cfg, src); cmd != "" {
+			out, err = ex.Output(ctx, cmd)
+			return err
+		}
+		// Redis and Valkey load a snapshot only at startup: stop, rewrite the data files, start.
+		image, err := ex.Output(ctx, "docker inspect -f '{{.Config.Image}}' "+q(name))
+		if err != nil {
+			return errors.New("the database container does not exist: deploy the database first")
+		}
+		if _, err := ex.Output(ctx, "docker stop -t 60 "+q(name)); err != nil {
+			return err
+		}
+		out, err = ex.Output(ctx, docker.RedisRestoreCommand(r.UUID, image, src))
+		c, cancelStart := cleanup()
+		defer cancelStart()
+		if _, startErr := ex.Output(c, "docker start "+q(name)); startErr != nil && err == nil {
+			err = fmt.Errorf("restored, but the database did not start again: %w", startErr)
+		}
+		return err
+	})
+	out = redactAll(out, cfg.Password, cfg.RootPassword)
+	if errors.Is(err, ErrBusy) {
+		return out, err
+	}
+	if err != nil && !errors.Is(err, ErrBackupMissing) { // that one is told apart by callers, and holds no output
+		err = errors.New(redactAll(err.Error(), cfg.Password, cfg.RootPassword))
+	}
+	e.RefreshResourceStatus(context.Background(), r)
+	return out, err
+}
+
+// ErrBackupMissing means the backup's file is gone from the server.
+var ErrBackupMissing = errors.New("the backup file no longer exists on the server")
+
+// OpenBackup checks that a backup file exists and returns a function that streams it.
+func (e *Engine) OpenBackup(ctx context.Context, r *store.Resource, b *store.Backup) (func(w io.Writer) error, error) {
 	ex, _, err := e.ExecutorForResource(r)
+	if err != nil {
+		return nil, err
+	}
+	p, err := e.backupFile(ctx, ex, r, b)
+	if err != nil {
+		return nil, err
+	}
+	return func(w io.Writer) error { return ex.Run(ctx, "cat "+q(p), w) }, nil
+}
+
+const fileMissing = "GETHOST_FILE_MISSING"
+
+// backupFile returns where a backup's file is after checking that it is still there. A server that
+// cannot be reached is reported as such, not as a missing file.
+func (e *Engine) backupFile(ctx context.Context, ex executor.Executor, r *store.Resource, b *store.Backup) (string, error) {
+	p, err := e.BackupPath(ex, r, b.Filename)
 	if err != nil {
 		return "", err
 	}
-	cmd := docker.RestoreCommand(r.UUID, cfg, e.BackupPath(ex, r, b.Filename))
-	if cmd == "" {
-		return "", fmt.Errorf("in-place restore is not supported for %s; download the backup and restore manually", cfg.Engine)
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
-	defer cancel()
-	out, err := ex.Output(ctx, cmd)
-	return redactAll(out, cfg.Password, cfg.RootPassword), err
-}
-
-func (e *Engine) StreamBackup(ctx context.Context, r *store.Resource, b *store.Backup, w io.Writer) error {
-	ex, _, err := e.ExecutorForResource(r)
+	out, err := ex.Output(ctx, "[ -f "+q(p)+" ] || echo "+fileMissing)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return ex.Run(ctx, "cat "+q(e.BackupPath(ex, r, b.Filename)), w)
-}
-
-func (e *Engine) DeleteBackupFile(ctx context.Context, r *store.Resource, b *store.Backup) {
-	if ex, _, err := e.ExecutorForResource(r); err == nil {
-		ex.Run(ctx, "rm -f "+q(e.BackupPath(ex, r, b.Filename)), nil)
+	if strings.Contains(out, fileMissing) {
+		return "", ErrBackupMissing
 	}
+	return p, nil
 }
 
 func atoiDefault(s string, d int) int {
-	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+	if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= 65535 {
 		return n
 	}
 	return d

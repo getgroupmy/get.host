@@ -23,8 +23,10 @@ Linux box.
   optional build step). Also docker-compose repositories. Public repos, private repos with deploy keys, or
   token URLs.
 - **Applications from images**: any registry image, with `linux/arm64` / `linux/amd64` platform selection.
-- **Zero-downtime deploys**: the new container must be running (and pass an optional HTTP health check)
-  before traffic moves over. A failed deploy leaves the old version serving.
+- **Deploys without a gap**: a new version starts next to the running one and receives no request until it
+  is up (and passes the optional HTTP health check). Then it takes over and the old one is stopped. A
+  version that never becomes healthy is removed without anyone having seen it. The cases with a short
+  interruption are listed under [How a deploy replaces a running app](#how-a-deploy-replaces-a-running-app).
 - **Rollbacks**: redeploy any of the last *N* built images with one click.
 - **Push-to-deploy**: GitHub webhooks (HMAC-verified), GitLab webhooks (token) or a generic deploy URL for
   any CI. Branch filtering is built in.
@@ -33,13 +35,14 @@ Linux box.
   restore.
 - **One-click services**: Open WebUI (talks to Ollama on the Mac), n8n, Uptime Kuma, Gitea, Ghost,
   WordPress, Umami, Grafana, MinIO, NocoDB, Vaultwarden. All use multi-arch images and generate their own
-  secrets.
-- **Domains & HTTPS**: Traefik reverse proxy with Let's Encrypt, path routing, and generated domains
-  (`*.localhost`, `sslip.io`, or your wildcard domain).
-- **Environment variables**: per resource, with build-time flags, secret masking in logs and `.env` paste.
+  secrets. Or paste your own compose file.
+- **Domains & HTTPS**: Traefik reverse proxy with Let's Encrypt, path routing, and generated addresses that
+  work without any DNS setup.
+- **Environment variables**: per resource, multi-line values, secret masking in logs and `.env` paste.
+  Every variable reaches the running container; one marked *Build* is passed to the build as well.
 - **Projects → environments** (production, staging, …) to organise resources.
-- **Servers**: this machine plus any number of SSH servers. Includes validation, Docker install for Linux,
-  container metrics and image cleanup.
+- **Servers**: this machine plus any number of SSH servers (their host keys are pinned on first connect).
+  Includes validation, Docker install for Linux, container metrics and image cleanup.
 - **Operations**: live deployment logs, container logs, start/stop/restart, status monitoring and an audit
   log.
 - **Notifications**: Slack, Discord, ntfy or any JSON webhook, for failed deploys, failed backups, stopped
@@ -53,18 +56,28 @@ Linux box.
    brew install --cask orbstack
    ```
    Open it once so it starts the engine and enable *Start at login*. Docker Desktop and Colima work too.
-2. **Install GET.host** from a checkout of this repo. The installer builds the binary and registers a
-   launchd agent:
+2. **Install GET.host** from a checkout of this repo. The installer builds the binary (it installs Go with
+   Homebrew when Go is missing) and registers a launchd agent:
    ```bash
    git clone https://github.com/getgroupmy/get.host.git && cd get.host
    ```
    ```bash
    ./scripts/install-macos.sh
    ```
+   If the macOS firewall asks whether `gethost` may accept incoming connections, allow it. The same goes
+   for the question whether `gethost` may find devices on your local network: it needs that to reach other
+   machines there, such as a server you add over SSH.
 3. **Open http://localhost:8000** and create the admin account.
 4. **Servers → this Mac → Start proxy.** Traefik now listens on ports 80/443.
-5. **Projects → New project → + New resource** and deploy something. With no domain configured, apps get a
-   URL like `http://myapp-x1y2.localhost`, which works in any browser on the Mac.
+5. **Projects → New project → + New resource** and deploy something. With no domain configured, a new app
+   gets an address that contains this Mac's address on your network, like
+   `http://myapp-x1y2.192.168.1.20.sslip.io`. It works from every device on the network without any DNS
+   setup.
+
+   Some routers refuse to resolve such names (DNS rebinding protection), and they need an internet
+   connection. GET.host checks this, and otherwise gives the app `http://myapp-x1y2.localhost`, which opens
+   only in a browser on the Mac itself (and not in Safari before macOS 26). A wildcard domain of your own
+   (see below) avoids both.
 
 ### Always-on checklist
 
@@ -72,10 +85,11 @@ Linux box.
 |---|---|
 | Never sleep, restart after power loss | `sudo pmset -a sleep 0 disksleep 0 autorestart 1 womp 1` |
 | Start after reboot | System Settings → Users & Groups → *Automatically log in*. The launchd agent and OrbStack start with your session. |
-| Reach apps from other devices | Servers → this Mac → Edit → set the address to the Mac's LAN IP (e.g. `192.168.1.20`). New apps then get `http://app-x1y2.192.168.1.20.sslip.io`. |
-| Public domains with HTTPS | Forward ports 80 and 443 on your router to the Mac, or use a tunnel (e.g. Cloudflare Tunnel to `http://localhost:80`). Point DNS at your public IP, then set `https://` domains on your apps. |
-| Wildcard domains | Point `*.apps.example.com` at the Mac and set *Settings → Wildcard domain*. |
-| Dashboard on a domain | *Settings → Dashboard domain* (e.g. `https://deploy.example.com`), then restart the proxy. |
+| A fixed address | Give the Mac a fixed address in your router (DHCP reservation). Generated app addresses contain it. |
+| Public domains with HTTPS | Forward ports 80 and 443 on your router to the Mac and point DNS at your public IP. Then give apps `https://` domains: certificates come from Let's Encrypt. |
+| Behind a tunnel | A tunnel that provides HTTPS itself (e.g. Cloudflare Tunnel) points at `http://localhost:80`. Write the app's domain with `http://` in GET.host: the tunnel adds the HTTPS, and an `https://` domain would redirect in a loop. The app is told that requests arrive over plain HTTP, which a few apps object to. |
+| Wildcard domains | Point `*.apps.example.com` at the Mac and set *Settings → Wildcard domain*. New apps get `name.apps.example.com`. |
+| Dashboard on a domain | *Settings → Dashboard domain* (e.g. `https://deploy.example.com`), then restart the proxy. `http://localhost:8000` keeps working whatever is set there. |
 | Local LLMs | `brew install ollama && ollama serve`, then deploy the **Open WebUI** service. It reaches Ollama at `host.docker.internal:11434`. |
 
 The M4 Pro builds native **arm64** images. If you deploy those images to an x86 server, set the app's
@@ -89,8 +103,18 @@ Uninstall with `./scripts/uninstall-macos.sh`. Your data in `~/.gethost` and you
 sudo ./scripts/install-linux.sh
 ```
 
-This installs Docker if it's missing, then sets up a systemd service with data in `/var/lib/gethost`. You
-can also run `docker compose up -d` with the included `docker-compose.yml`.
+This installs Docker if it's missing, then sets up a systemd service with data in `/var/lib/gethost`. Go
+1.26 or newer has to be installed (https://go.dev/dl/). You can also run `docker compose up -d` with the
+included `docker-compose.yml`, which needs no Go on the server.
+
+## Upgrading
+
+Pull the new version and run the installer again (`./scripts/install-macos.sh`, or
+`sudo ./scripts/install-linux.sh`). It replaces the binary and restarts GET.host; deployments that are
+running at that moment are cancelled, apps keep running.
+
+GET.host does not change a proxy that is running. When a version starts the proxy differently, restart it
+once from the server's page (**Start proxy**); apps on that server are unreachable for a few seconds.
 
 ## Adding a remote server
 
@@ -101,21 +125,99 @@ can also run `docker compose up -d` with the included `docker-compose.yml`.
 3. Go to **Servers → Add server**, then use **Install Docker** (Ubuntu/Debian), **Validate** and **Start
    proxy**.
 
-Builds run on the server that hosts the app; GET.host itself only sends commands over SSH.
+Builds run on the server that hosts the app; GET.host itself only sends commands over SSH. The server's
+host key is remembered on the first connection. If it changes later, GET.host refuses to connect until you
+choose **Forget host key** on the server's page.
+
+## How a deploy replaces a running app
+
+1. The image is built or pulled. Nothing that runs is touched before that has worked.
+2. The new container starts next to the running one. The proxy keeps sending every request to the old one.
+3. GET.host waits until the new container is up: until its Docker health check reports healthy, or, if the
+   image has none, until it has run for about ten seconds without crashing. Then the app's *health check
+   path*, if you set one, has to answer with a success status.
+4. The new container takes over, and the old one is stopped (`docker stop`, 15 seconds) and removed.
+
+If step 3 fails, the new container is removed, the deployment fails with the container's last log lines,
+and the running version was never disturbed.
+
+What to know:
+
+- **Let your app exit on the stop signal.** While the old container shuts down, both versions answer. An
+  app that finishes its requests and exits on `SIGTERM` makes that unnoticeable. An app that ignores the
+  signal keeps answering next to the new version for 15 seconds and is then killed; requests it is working
+  on at that moment fail.
+- A request that reaches the old container in the instant it closes can be lost, because the proxy does not
+  send a request twice. In load tests this was about one request in tens of thousands.
+- **Some deploys stop the old version first**, with a short interruption: apps with volumes or host port
+  mappings (two copies must not share them), deploys that change the app's port, and apps set to *Always
+  stop the old version first*. If the new version then fails, the old container is started again.
+- **If GET.host stops during a deploy**, the deploy is cancelled and its container removed. If GET.host is
+  killed or the machine loses power, the next start puts things right: a new container that had not taken
+  over yet is removed (and the previous one started again if it had been stopped); one that had already
+  taken over stays, and the deployment counts as finished.
+
+Compose projects and services are updated by `docker compose up`, which replaces changed containers in
+place: expect a short interruption for those.
 
 ## Concepts
 
 | Concept | What it is |
 |---|---|
-| Server | A Docker host: this machine (`local`) or SSH. Every resource runs on one server, on a shared Docker network called `gethost`. |
+| Server | A Docker host: this machine (`local`) or SSH. Every resource runs on one server. |
 | Project / Environment | Folders for resources. Each project starts with `production`. |
-| Application | Git repo or image → container `gh-<uuid>-<deploy>` with network alias `gh-<uuid>`. |
+| Application | Git repo or image → container `gh-<uuid>-<deploy>`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Database | Container `gh-<uuid>` with volume `gh-<uuid>-data`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Service | A compose project named `gh-<uuid>`, built from a template or your own compose file. |
 | Deployment | A queued job with a live log. Deployments for the same resource run one at a time. |
 
+**Networking.** Applications, databases and the main service of every compose project share the Docker
+network `gethost`, where each is known by its internal name `gh-<uuid>` (shown on the resource's page).
+That is how an app reaches its database. A compose project also keeps a network of its own: its services
+find each other by their service names as usual, and those names are not visible to other projects. A
+second network, `gethost-ingress`, is where the proxy finds the container that currently answers for each
+resource; you never need to use it.
+
 Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASSWORD_<NAME>}`,
 `${GH_USER_<NAME>}` and `${GH_SECRET_<NAME>}`. The generated values are stored as the service's variables.
+
+## Domains and addresses
+
+- Write a domain as `app.example.com` or `https://app.example.com` for HTTPS with a Let's Encrypt
+  certificate, or as `http://…` for plain HTTP. A path (`example.com/api`) is routed to the app and removed
+  from the request. Plain HTTP requests to an HTTPS domain are redirected.
+- Certificates need ports 80 and 443 of the proxy to be reachable from the internet.
+- If you move the proxy to other ports (*Settings → Proxy HTTP/HTTPS port*, then restart the proxy),
+  `http://` addresses carry the HTTP port (`http://app.example.com:8080`). `https://` addresses do not get
+  a port: they are expected to arrive through a router or tunnel that forwards port 443. Write the port
+  into the domain if it is opened directly.
+- The dashboard itself can sit behind another reverse proxy or tunnel. Set `GETHOST_TRUSTED_PROXIES` to
+  that proxy's addresses (comma-separated addresses or networks, e.g. `127.0.0.1,10.0.0.0/8`), so that
+  sign-in protection sees the real client addresses instead of the proxy's.
+
+## Databases and backups
+
+- Backups are compressed dumps, stored below the data directory of the server that runs the database and
+  readable only by the account GET.host runs as. Schedule them per database (hourly, daily or weekly) and
+  choose how many to keep.
+- What a restore does to data that is newer than the backup depends on the engine. PostgreSQL and MongoDB
+  put back everything that is in the backup, and leave tables or collections created after it. MySQL and
+  MariaDB drop the database and create it again from the backup. Redis and Valkey replace all keys, and the
+  database is stopped and started for it.
+- Moving to a newer major version of a database usually needs a dump and a restore, not just a new image.
+- MySQL passwords cannot contain `'` or `\` (the MySQL image cannot set such a password).
+
+## Good to know
+
+- **Forgot the password?** On the machine that runs GET.host:
+  ```bash
+  ~/.gethost/bin/gethost reset-password you@example.com 'new-password'
+  ```
+  (On Linux: `sudo gethost reset-password -data /var/lib/gethost you@example.com 'new-password'`.)
+- **Logs** of GET.host itself: `~/.gethost/logs/gethost.log` on macOS, `journalctl -u gethost` on Linux.
+- **One GET.host per data directory.** A second one started on the same directory exits with a message.
+- **The data directory is private** (mode 700): it holds the database, deploy keys, checkouts of private
+  repositories and backups.
 
 ## API
 
@@ -154,7 +256,8 @@ make mac
 ```
 
 `make test` runs vet and the unit tests. `make run` builds and starts GET.host with data in `./.dev-data`.
-`make mac` cross-compiles a darwin/arm64 binary into `bin/`.
+`make mac` cross-compiles a darwin/arm64 binary into `bin/`. Building needs Go 1.26 or newer; an older Go
+(1.21 or newer) downloads the right one by itself.
 
 Layout: `cmd/gethost` (entrypoint), `internal/store` (SQLite), `internal/executor` (local shell / SSH),
 `internal/docker` (command and label builders), `internal/deploy` (queue, build packs, rollouts, backups),
@@ -167,10 +270,14 @@ embedded).
   access to that server, so only invite people you trust. Only admins can manage users and instance
   settings.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. Cookie-authenticated writes require a
-  custom header (CSRF protection), and logins are rate-limited.
-- Secrets are masked in deployment logs. Env files are written with mode 0600 and deleted right after
-  `docker run`.
-- SSH host keys are not pinned yet (trust on first use is planned). Use GET.host on networks you trust.
+  custom header (CSRF protection). Failed sign-ins are limited per address and per browser, so strangers
+  guessing passwords cannot lock you out.
+- Secrets are masked in deployment logs. Env files are written with mode 0600 and deleted right after the
+  container has been created.
+- SSH host keys are pinned on first connect (trust on first use). A server that presents another key later
+  is refused.
+- The proxy asks only Docker where the containers it serves are, never the DNS servers of your network.
+- GET.host runs `docker` as the account it is installed under. Use it on machines and networks you trust.
 
 ## Credits
 

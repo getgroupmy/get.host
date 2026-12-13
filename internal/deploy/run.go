@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,13 +22,36 @@ import (
 
 var q = executor.Quote
 
+// run is one deployment in progress.
 type run struct {
-	e   *Engine
-	ex  executor.Executor
-	sv  *store.Server
-	r   *store.Resource
-	d   *store.Deployment
-	log *logWriter
+	e    *Engine
+	ex   executor.Executor
+	sv   *store.Server
+	r    *store.Resource
+	d    *store.Deployment
+	log  *logWriter
+	base string // the server's GET.host directory
+	work string // scratch directory of this deployment, removed when it ends
+}
+
+// areaDir returns <base>/<area>/<name> and refuses anything that could point elsewhere: these
+// directories are created and deleted by GET.host.
+func areaDir(base, area, name string) (string, error) {
+	if !path.IsAbs(base) || path.Clean(base) == "/" || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\ \t\r\n") {
+		return "", fmt.Errorf("refusing to work in %q/%s/%q", base, area, name)
+	}
+	return path.Join(path.Clean(base), area, name), nil
+}
+
+// cleanup returns a context for tidying up after the deployment's own context may have ended.
+func cleanup() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 2*time.Minute)
+}
+
+func (r *run) removeWork() {
+	ctx, cancel := cleanup()
+	defer cancel()
+	r.ex.Run(ctx, "rm -rf "+q(r.work), nil)
 }
 
 // sh runs a command, echoing it and streaming its output into the deployment log.
@@ -35,7 +60,7 @@ func (r *run) sh(ctx context.Context, c string) error {
 	return r.ex.Run(ctx, c, r.log)
 }
 
-// quiet runs a command without logging the command line (output still logged).
+// quiet runs a command without logging the command line.
 func (r *run) quiet(ctx context.Context, c string, out io.Writer) error {
 	return r.ex.Run(ctx, c, out)
 }
@@ -55,6 +80,43 @@ func (r *run) vars() (runtime, build map[string]string, err error) {
 	return
 }
 
+func (r *run) ensureNetwork(ctx context.Context) error {
+	if out, err := r.ex.Output(ctx, docker.EnsureNetworks()); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("could not prepare the Docker networks on this server (is Docker running?): %s", firstLine(out, err))
+	}
+	return nil
+}
+
+func firstLine(out string, err error) string {
+	out = strings.TrimSpace(out)
+	if out == "" {
+		return err.Error()
+	}
+	if i := strings.IndexByte(out, '\n'); i >= 0 {
+		out = out[:i]
+	}
+	return out
+}
+
+// logRotation reports whether containers can be started with a log size cap.
+func (r *run) logRotation(ctx context.Context) bool {
+	driver, err := r.ex.Output(ctx, "docker info --format '{{.LoggingDriver}}'")
+	return err == nil && docker.SupportsLogRotation(driver)
+}
+
+// warnIfNoProxy tells the user why a domain will not answer.
+func (r *run) warnIfNoProxy(ctx context.Context, domains []string) {
+	if len(domains) == 0 {
+		return
+	}
+	if state, _ := r.ex.Output(ctx, docker.ProxyState()); state != "running" {
+		r.log.Logf("WARNING: the proxy is not running on this server, so the domains will not answer. Start it on the server page.")
+	}
+}
+
 // ---------------- applications ----------------
 
 func (r *run) application(ctx context.Context) error {
@@ -69,32 +131,37 @@ func (r *run) application(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := r.ensureNetwork(ctx); err != nil {
+		return err
+	}
+	if cfg.BuildPack == "compose" {
+		return r.composeApp(ctx, cfg, runtimeEnv)
+	}
 	if _, ok := runtimeEnv["PORT"]; !ok {
 		runtimeEnv["PORT"] = strconv.Itoa(cfg.Port)
 	}
-	if err := r.quiet(ctx, docker.EnsureNetwork(), r.log); err != nil {
-		return fmt.Errorf("docker network: %w (is Docker running?)", err)
-	}
 
-	base := r.ex.BaseDir()
-	work := path.Join(base, "builds", r.d.UUID)
-	defer r.ex.Run(context.Background(), "rm -rf "+q(work), nil)
-
-	var image string
+	// image is what the container runs; pinned, if set, names exactly this version of it (a digest),
+	// which is what a later rollback needs: a tag like nginx:alpine moves on with every pull.
+	var image, pinned string
 	switch {
 	case r.d.RollbackOf != "":
 		prev, err := r.e.Store.DeploymentByUUID(r.d.RollbackOf)
-		if err != nil || prev.Image == "" {
+		if err != nil || prev.ResourceID != r.r.ID || prev.Image == "" {
 			return fmt.Errorf("deployment %s has no image to roll back to", r.d.RollbackOf)
 		}
 		image = prev.Image
-		r.e.Store.SetDeploymentCommit(r.d.ID, prev.CommitSHA, "rollback: "+prev.CommitMessage)
+		r.e.Store.SetDeploymentCommit(r.d.ID, prev.CommitSHA, "rollback: "+strings.TrimPrefix(prev.CommitMessage, "rollback: "))
 		r.log.Logf("Rolling back to image %s", image)
-		if err := r.quiet(ctx, "docker image inspect "+q(image)+" >/dev/null 2>&1", nil); err != nil {
+		if r.quiet(ctx, "docker image inspect "+q(image)+" >/dev/null 2>&1", nil) != nil {
 			if cfg.Source != "image" {
 				return fmt.Errorf("image %s no longer exists on the server (only the last %d builds are kept)", image, cfg.KeepImages)
 			}
-			if err := r.sh(ctx, "docker pull "+q(image)); err != nil {
+			pull := "docker pull "
+			if cfg.Platform != "" {
+				pull += "--platform " + q(cfg.Platform) + " "
+			}
+			if err := r.sh(ctx, pull+q(image)); err != nil {
 				return err
 			}
 		}
@@ -106,28 +173,30 @@ func (r *run) application(ctx context.Context) error {
 			pull += "--platform " + q(cfg.Platform) + " "
 		}
 		if err := r.sh(ctx, pull+q(image)); err != nil {
-			if r.quiet(ctx, "docker image inspect "+q(image)+" >/dev/null 2>&1", nil) != nil {
-				return err
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			r.log.Logf("Pull failed; using the copy of %s already on the server.", image)
+			if r.quiet(ctx, "docker image inspect "+q(image)+" >/dev/null 2>&1", nil) != nil {
+				return fmt.Errorf("could not pull %s: %w", image, err)
+			}
+			r.log.Logf("Pull failed; using the copy of %s that is already on the server.", image)
 		}
-		if digest, err := r.ex.Output(ctx, "docker image inspect -f '{{index .RepoDigests 0}}' "+q(image)+" 2>/dev/null"); err == nil && digest != "" {
-			r.e.Store.SetDeploymentCommit(r.d.ID, shortDigest(digest), image)
+		if digests, err := r.ex.Output(ctx, "docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "+q(image)+" 2>/dev/null"); err == nil {
+			if pinned = docker.PinnedImage(image, strings.Fields(digests)); pinned != "" {
+				r.e.Store.SetDeploymentCommit(r.d.ID, shortDigest(pinned), image)
+			}
 		}
 	default:
-		src := path.Join(work, "src")
-		sha, err := r.clone(ctx, cfg, work, src)
+		src := path.Join(r.work, "src")
+		sha, err := r.checkout(ctx, cfg, src, r.d.CommitSHA)
 		if err != nil {
 			return err
 		}
 		ctxDir := path.Join(src, strings.Trim(cfg.BaseDir, "/"))
-		pack := cfg.BuildPack
-		if pack == "compose" {
-			return r.composeProject(ctx, composeSpec{
-				dir: ctxDir, composeFile: cfg.ComposePath, service: cfg.ComposeService,
-				port: cfg.Port, domains: cfg.Domains, interp: runtimeEnv, runtimeEnv: runtimeEnv, build: true,
-			})
+		if r.quiet(ctx, "test -d "+q(ctxDir), nil) != nil {
+			return fmt.Errorf("base directory %s does not exist in the repository", cfg.BaseDir)
 		}
+		pack := cfg.BuildPack
 		if pack == "auto" {
 			pack = r.detect(ctx, ctxDir, cfg)
 			r.log.Logf("Detected build pack: %s", pack)
@@ -135,6 +204,7 @@ func (r *run) application(ctx context.Context) error {
 		if pack == "static" && cfg.Port != 80 {
 			r.log.Logf("Static sites are served by nginx on port 80 (configured port %d ignored).", cfg.Port)
 			cfg.Port = 80
+			runtimeEnv["PORT"] = "80"
 		}
 		tag := sha
 		if len(tag) > 12 {
@@ -143,12 +213,15 @@ func (r *run) application(ctx context.Context) error {
 		if tag == "" {
 			tag = r.d.UUID
 		}
-		image = fmt.Sprintf("gh-%s:%s", r.r.UUID, tag)
+		image = fmt.Sprintf("%s:%s", docker.ContainerName(r.r.UUID), tag)
 		if err := r.build(ctx, pack, cfg, ctxDir, image, buildEnv); err != nil {
 			return err
 		}
 	}
-	r.e.Store.SetDeploymentImage(r.d.ID, image)
+	if pinned == "" {
+		pinned = image
+	}
+	r.e.Store.SetDeploymentImage(r.d.ID, pinned)
 	if err := r.rollout(ctx, cfg, image, runtimeEnv); err != nil {
 		return err
 	}
@@ -163,54 +236,123 @@ func shortDigest(d string) string {
 	return ""
 }
 
-func (r *run) clone(ctx context.Context, cfg *docker.AppConfig, work, src string) (string, error) {
-	// only allow normal transports (blocks ext:: and friends)
-	gitEnv := "GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file "
+var reCommit = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+
+// gitAccess prepares everything git needs to reach the repository without a prompt and without
+// credentials on a command line: an SSH wrapper (deploy key, pinned host keys) and, for tokens
+// embedded in an https URL, a private config file that adds them back to requests for that host.
+type gitAccess struct {
+	env   string // environment assignments placed before git
+	opts  string // options placed right after "git"
+	clean string // repository URL without credentials: safe to log and to store
+}
+
+func (r *run) gitAccess(ctx context.Context, cfg *docker.AppConfig) (*gitAccess, error) {
+	// only ordinary transports (no ext:: and friends), never wait for a password prompt
+	a := &gitAccess{env: "GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file ", clean: cfg.GitURL}
+	known, err := areaDir(r.base, "ssh", "known_hosts")
+	if err != nil {
+		return nil, err
+	}
+	// The first connection to a git host stores its key; a different key later is refused.
+	ssh := "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=" + q(known) +
+		" -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 	if cfg.GitKeyID != nil {
 		k, err := r.e.Store.KeyByID(*cfg.GitKeyID)
 		if err != nil {
-			return "", fmt.Errorf("deploy key: %w", err)
+			return nil, fmt.Errorf("deploy key: %w", err)
 		}
-		keyPath := path.Join(work, ".deploy_key")
+		keyPath := path.Join(r.work, "deploy_key")
 		if err := r.ex.WriteFile(ctx, keyPath, []byte(strings.TrimSpace(k.PrivateKey)+"\n"), 0o600); err != nil {
-			return "", err
+			return nil, err
 		}
-		gitEnv += "GIT_SSH_COMMAND=" + q("ssh -i "+keyPath+" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null") + " "
+		ssh += " -i " + q(keyPath) + " -o IdentitiesOnly=yes"
 	}
-	r.log.Logf("Cloning %s (branch %s)", redactURL(cfg.GitURL), cfg.Branch)
-	cmd := fmt.Sprintf("mkdir -p %s && %sgit clone --depth 1 --single-branch --branch %s -- %s %s",
-		q(work), gitEnv, q(cfg.Branch), q(cfg.GitURL), q(src))
-	if r.d.CommitSHA != "" {
-		if !regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`).MatchString(r.d.CommitSHA) {
-			return "", fmt.Errorf("invalid commit %q", r.d.CommitSHA)
+	a.env += "GIT_SSH_COMMAND=" + q(ssh) + " "
+	if err := r.quiet(ctx, "mkdir -p "+q(path.Dir(known)), nil); err != nil {
+		return nil, err
+	}
+
+	if u, err := url.Parse(cfg.GitURL); err == nil && u.User != nil && (u.Scheme == "https" || u.Scheme == "http") {
+		if pw, ok := u.User.Password(); ok {
+			r.log.Redact(pw)
+		} else {
+			r.log.Redact(u.User.Username()) // https://<token>@host/…
 		}
-		cmd += fmt.Sprintf(" && cd %s && %sgit fetch --depth 1 origin %s && git checkout -q FETCH_HEAD", q(src), gitEnv, r.d.CommitSHA)
+		host := u.Scheme + "://" + u.Host + "/"
+		withCreds := u.Scheme + "://" + u.User.String() + "@" + u.Host + "/"
+		u.User = nil
+		a.clean = u.String()
+		cfgPath := path.Join(r.work, "git.config")
+		content := fmt.Sprintf("[url %s]\n\tinsteadOf = %s\n", gitConfigQuote(withCreds), host)
+		if err := r.ex.WriteFile(ctx, cfgPath, []byte(content), 0o600); err != nil {
+			return nil, err
+		}
+		a.opts = " -c include.path=" + q(cfgPath)
 	}
-	r.log.Cmd(strings.Replace(cmd, cfg.GitURL, redactURL(cfg.GitURL), 1))
-	if err := r.quiet(ctx, cmd, r.log); err != nil {
-		return "", fmt.Errorf("git clone failed: %w", err)
+	return a, nil
+}
+
+func gitConfigQuote(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// checkout brings dir to the configured branch — or to one commit — and returns that commit.
+// dir may already hold an earlier checkout (compose apps keep theirs): tracked files are replaced,
+// untracked ones (data written next to the code) are left alone.
+func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit string) (string, error) {
+	if commit != "" && !reCommit.MatchString(commit) {
+		return "", fmt.Errorf("invalid commit %q", commit)
 	}
-	info, err := r.ex.Output(ctx, "cd "+q(src)+" && git log -1 --pretty=format:'%H%n%s'")
+	if r.quiet(ctx, "command -v git >/dev/null", nil) != nil {
+		return "", fmt.Errorf("git is not installed on this server (macOS: xcode-select --install; Debian/Ubuntu: apt-get install git)")
+	}
+	a, err := r.gitAccess(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
-	parts := strings.SplitN(info, "\n", 2)
-	sha, msg := parts[0], ""
-	if len(parts) > 1 {
-		msg = parts[1]
+	git := a.env + "git" + a.opts
+	// the bare name lets git find a branch or, failing that, a tag of that name
+	fetchBranch := fmt.Sprintf("%s fetch --no-tags --force --depth %%d -- %s %s", git, q(a.clean), q(cfg.Branch))
+	steps := []string{
+		"mkdir -p " + q(dir),
+		"cd " + q(dir),
+		"git -c init.defaultBranch=main init -q .",
+		// no credentials here: the stored URL only serves relative submodule paths
+		"git config remote.origin.url " + q(a.clean),
 	}
+	if commit == "" {
+		r.log.Logf("Fetching %s (branch %s)", a.clean, cfg.Branch)
+		steps = append(steps, fmt.Sprintf(fetchBranch, 1), "git checkout -q -f --detach FETCH_HEAD")
+	} else {
+		r.log.Logf("Fetching %s (commit %s)", a.clean, commit)
+		// Not every server hands out a single commit by id: fall back to recent history of the branch.
+		steps = append(steps, fmt.Sprintf("{ %s fetch --no-tags --force --depth 1 -- %s %s 2>/dev/null || %s; }",
+			git, q(a.clean), commit, fmt.Sprintf(fetchBranch, 200)),
+			"git checkout -q -f --detach "+commit)
+	}
+	steps = append(steps,
+		// submodules, if the repository has any
+		fmt.Sprintf("{ [ ! -f .gitmodules ] || %s submodule update --init --recursive --force --depth 1; }", git))
+	cmd := strings.Join(steps, " && ")
+	r.log.Cmd(cmd)
+	if err := r.quiet(ctx, cmd, r.log); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if commit != "" {
+			return "", fmt.Errorf("git could not check out commit %s: is it on branch %s? (%w)", commit, cfg.Branch, err)
+		}
+		return "", fmt.Errorf("git fetch failed — check the repository URL, the branch name and the credentials or deploy key (%w)", err)
+	}
+	info, err := r.ex.Output(ctx, "cd "+q(dir)+" && git log -1 --pretty=format:'%H%n%s'")
+	if err != nil {
+		return "", err
+	}
+	sha, msg, _ := strings.Cut(info, "\n")
 	r.e.Store.SetDeploymentCommit(r.d.ID, sha, msg)
 	r.log.Logf("Commit %s: %s", sha, msg)
 	return sha, nil
-}
-
-func redactURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		return raw
-	}
-	u.User = url.User("***")
-	return u.String()
 }
 
 func (r *run) detect(ctx context.Context, dir string, cfg *docker.AppConfig) string {
@@ -229,19 +371,31 @@ func (r *run) detect(ctx context.Context, dir string, cfg *docker.AppConfig) str
 	return "unknown"
 }
 
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir, image string, buildEnv map[string]string) error {
 	platform := ""
 	if cfg.Platform != "" {
 		platform = " --platform " + q(cfg.Platform)
 	}
 	buildArgs := ""
-	for k, v := range buildEnv {
-		buildArgs += " --build-arg " + q(k+"="+v)
+	for _, k := range sortedKeys(buildEnv) { // sorted: the same input gives the same command and cache key
+		buildArgs += " --build-arg " + q(k+"="+buildEnv[k])
 	}
 	labels := fmt.Sprintf(" --label %s --label %s", q(docker.LabelManaged+"=true"), q(docker.LabelResource+"="+r.r.UUID))
 	r.log.Logf("Building image %s with %s", image, pack)
 	switch pack {
 	case "dockerfile":
+		if r.quiet(ctx, "test -f "+q(path.Join(dir, cfg.DockerfilePath)), nil) != nil {
+			return fmt.Errorf("%s not found in the repository (base directory %s)", cfg.DockerfilePath, cfg.BaseDir)
+		}
 		return r.sh(ctx, fmt.Sprintf("cd %s && docker build%s%s%s -t %s -f %s .", q(dir), platform, labels, buildArgs, q(image), q(cfg.DockerfilePath)))
 	case "nixpacks":
 		if r.quiet(ctx, "command -v nixpacks >/dev/null", nil) != nil {
@@ -260,14 +414,20 @@ func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir
 		if cfg.StartCommand != "" {
 			c += " --start-cmd " + q(cfg.StartCommand)
 		}
-		for k, v := range buildEnv {
-			c += " --env " + q(k+"="+v)
+		for _, k := range sortedKeys(buildEnv) {
+			c += " --env " + q(k+"="+buildEnv[k])
 		}
 		return r.sh(ctx, c)
 	case "static", "node":
-		df := generatedDockerfile(pack, cfg)
-		dfPath := path.Join(dir, "Dockerfile.gethost")
-		if err := r.ex.WriteFile(ctx, dfPath, []byte(df), 0o644); err != nil {
+		df, ignore := generatedDockerfile(pack, cfg, sortedKeys(buildEnv))
+		if err := r.ex.WriteFile(ctx, path.Join(dir, "Dockerfile.gethost"), []byte(df), 0o644); err != nil {
+			return err
+		}
+		// BuildKit prefers <Dockerfile>.dockerignore over .dockerignore: keep the repository's own rules
+		// and make sure neither git metadata nor these generated files end up in the image.
+		prep := fmt.Sprintf("cd %s && { printf '%%s\\n' %s; [ ! -f .dockerignore ] || cat .dockerignore; } > Dockerfile.gethost.dockerignore",
+			q(dir), strings.Join(quoteAll(ignore), " "))
+		if err := r.quiet(ctx, prep, r.log); err != nil {
 			return err
 		}
 		r.log.Logf("Generated Dockerfile:\n%s", df)
@@ -276,31 +436,64 @@ func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, dir
 	return fmt.Errorf("could not detect how to build this repository: add a Dockerfile, install nixpacks, or choose the static build pack")
 }
 
-// generatedDockerfile covers the common no-Dockerfile cases without extra tooling.
-func generatedDockerfile(pack string, cfg *docker.AppConfig) string {
+func quoteAll(in []string) []string {
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = q(s)
+	}
+	return out
+}
+
+var reSimpleCommand = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+, -]+$`)
+
+// generatedDockerfile covers the common no-Dockerfile cases without extra tooling. It also returns
+// the patterns to keep out of the build context.
+// buildVars are the names of the build-time variables: a Dockerfile only sees a --build-arg that it declares.
+func generatedDockerfile(pack string, cfg *docker.AppConfig, buildVars []string) (dockerfile string, ignore []string) {
+	ignore = []string{".git", "Dockerfile.gethost", "Dockerfile.gethost.dockerignore"}
+	args, hasNodeEnv := "", false
+	for _, k := range buildVars {
+		if docker.ValidEnvKey(k) {
+			args += "ARG " + k + "\n"
+			hasNodeEnv = hasNodeEnv || k == "NODE_ENV"
+		}
+	}
 	install := cfg.InstallCommand
 	if install == "" {
 		install = "if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then corepack enable && yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci; else npm install; fi"
 	}
 	if pack == "static" {
 		if cfg.BuildCommand == "" {
-			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nRUN rm -f /usr/share/nginx/html/Dockerfile.gethost\n"
+			// the repository itself is the site: do not publish what was never meant to be served
+			ignore = append(ignore, ".gitignore", ".gitmodules", ".github", ".dockerignore", ".env", ".env.*", "node_modules")
+			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n" +
+				"RUN rm -rf /usr/share/nginx/html/.git /usr/share/nginx/html/Dockerfile.gethost /usr/share/nginx/html/Dockerfile.gethost.dockerignore\n", ignore
+		}
+		ignore = append(ignore, "node_modules")
+		// development dependencies (the bundler) are needed for the build, so NODE_ENV=production
+		// is set only after the install step
+		nodeEnv := "ARG NODE_ENV=production\n"
+		if hasNodeEnv {
+			nodeEnv = ""
 		}
 		return fmt.Sprintf(`FROM node:22-alpine AS build
 WORKDIR /app
-COPY . .
-ARG NODE_ENV=production
+%sCOPY . .
 RUN %s
-RUN %s
+%sRUN %s
 
 FROM nginx:alpine
 COPY --from=build /app/%s /usr/share/nginx/html
 RUN printf 'server {\n listen 80;\n root /usr/share/nginx/html;\n location / { try_files $uri $uri/ /index.html; }\n}\n' > /etc/nginx/conf.d/default.conf
-`, install, cfg.BuildCommand, strings.Trim(cfg.PublishDir, "/"))
+`, args, install, nodeEnv, cfg.BuildCommand, strings.Trim(cfg.PublishDir, "/")), ignore
 	}
-	start := cfg.StartCommand
+	ignore = append(ignore, "node_modules")
+	start := strings.TrimSpace(cfg.StartCommand)
 	if start == "" {
 		start = "npm start"
+	}
+	if reSimpleCommand.MatchString(start) {
+		start = "exec " + start // no shell left between the init process and the app
 	}
 	build := cfg.BuildCommand
 	if build == "" {
@@ -308,80 +501,209 @@ RUN printf 'server {\n listen 80;\n root /usr/share/nginx/html;\n location / { t
 	}
 	return fmt.Sprintf(`FROM node:22-alpine
 WORKDIR /app
-COPY . .
+%sCOPY . .
 RUN %s
 RUN %s
 ENV NODE_ENV=production
 EXPOSE %d
-CMD ["sh", "-c", %q]
-`, install, build, cfg.Port, start)
+LABEL %s="1"
+CMD ["sh", "-c", %s]
+`, args, install, build, cfg.Port, docker.LabelInit, jsonString(start)), ignore
 }
 
-// rollout starts the new container, waits for it to be healthy and only then removes the old one.
+// jsonString quotes s for the JSON form of a Dockerfile instruction (without turning & < > into escapes).
+func jsonString(s string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.Encode(s)
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// rollout replaces the running container with one from the given image.
+//
+// The proxy sends requests to the application's live name. By default the new container starts next
+// to the one that answers to that name, and joins it only once it is healthy; then the old one is
+// stopped. A version that never becomes healthy is removed without having seen a request. With host
+// ports, volumes, a changed port or on request the old container is stopped first and started again
+// if the new one fails.
 func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, env map[string]string) error {
 	name := docker.ContainerName(r.r.UUID)
 	newName := name + "-" + r.d.UUID[:8]
-	old, _ := r.ex.Output(ctx, fmt.Sprintf("docker ps -aq --filter label=%s=%s", docker.LabelResource, r.r.UUID))
-	oldIDs := strings.Fields(old)
-
-	if len(cfg.PortMappings) > 0 && len(oldIDs) > 0 {
-		r.log.Logf("Host port mappings are set: stopping the previous container first (brief downtime).")
-		r.quiet(ctx, "docker stop "+strings.Join(oldIDs, " ")+" >/dev/null", r.log)
+	old, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -aq --filter label=%s=%s", docker.LabelResource, r.r.UUID))
+	if err != nil {
+		return err
 	}
+	oldIDs := strings.Fields(old)
+	running, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -q --filter label=%s=%s", docker.LabelResource, r.r.UUID))
+	if err != nil {
+		return err
+	}
+	// containers the user stopped hold no port and write to no volume: only running ones matter,
+	// and only those are started again if the new container fails
+	runningIDs := strings.Fields(running)
+	stopFirst := cfg.StopFirst() && len(runningIDs) > 0
+	// The containers that answer to the live name now. Others may be running too — left behind by a
+	// deployment that was cut off before its container had proven itself, or started before the live
+	// name existed: those never get the name, and are removed with the rest at the end.
+	var live []string
+	for _, id := range runningIDs {
+		if out, err := r.ex.Output(ctx, docker.OnNetwork(docker.IngressNetwork, q(id))); err == nil && out == "yes" {
+			live = append(live, id)
+		}
+	}
+	portChanged := false
+	if !stopFirst && len(live) > 0 && len(cfg.Domains) > 0 {
+		// Both containers answer to the live name while they run side by side, and each brings routes
+		// for its own port: requests would be sent to a port the other one does not listen on.
+		if old := routedPort(ctx, r.ex, live); old != 0 && old != cfg.Port {
+			stopFirst, portChanged = true, true
+		}
+	}
+	// Side by side: the new container stays off the live name until it has proven itself. When
+	// nothing answers to the name, there is nobody to protect and it takes the name as it starts.
+	sideBySide := len(live) > 0 && !stopFirst
 
+	appDir, err := areaDir(r.base, "apps", r.r.UUID)
+	if err != nil {
+		return err
+	}
 	envContent, multiline := docker.EnvFile(env)
-	envPath := path.Join(r.ex.BaseDir(), "apps", r.r.UUID, r.d.UUID+".env")
+	envPath := path.Join(appDir, r.d.UUID+".env")
+	secretFiles := []string{envPath}
 	if err := r.ex.WriteFile(ctx, envPath, []byte(envContent), 0o600); err != nil {
 		return err
 	}
-	defer r.ex.Run(context.Background(), "rm -f "+q(envPath), nil)
+	valueFiles := map[string]string{}
+	for i, k := range sortedKeys(multiline) {
+		p := path.Join(appDir, fmt.Sprintf("%s.value%d", r.d.UUID, i))
+		if err := r.ex.WriteFile(ctx, p, []byte(multiline[k]), 0o600); err != nil {
+			return err
+		}
+		valueFiles[k] = p
+		secretFiles = append(secretFiles, p)
+	}
+	defer func() { // the container has its environment now; do not leave copies on disk
+		c, cancel := cleanup()
+		defer cancel()
+		r.ex.Run(c, "rm -f "+strings.Join(quoteAll(secretFiles), " "), nil)
+	}()
 
 	labels := []string{docker.LabelManaged + "=true", docker.LabelResource + "=" + r.r.UUID, docker.LabelDeploy + "=" + r.d.UUID}
-	labels = append(labels, docker.TraefikLabels(name, cfg.Domains, cfg.Port)...)
+	labels = append(labels, docker.TraefikLabels(r.r.UUID, cfg.Domains, cfg.Port)...)
 	vols := make([]string, 0, len(cfg.Volumes))
 	for _, v := range cfg.Volumes {
-		if !strings.HasPrefix(v, "/") && !strings.HasPrefix(v, ".") && !strings.HasPrefix(v, "~") {
-			v = name + "-" + v // namespace named volumes per resource
+		if !strings.HasPrefix(v, "/") {
+			v = name + "-" + v // named volumes are private to the resource
 		}
 		vols = append(vols, v)
 	}
+	initLabel, _ := r.ex.Output(ctx, fmt.Sprintf(`docker image inspect -f '{{index .Config.Labels "%s"}}' %s 2>/dev/null`, docker.LabelInit, q(image)))
 	spec := docker.RunSpec{
-		Name: newName, Alias: name, Image: image, EnvFile: envPath, Env: multiline,
+		Name: newName, Alias: name, Image: image, EnvFile: envPath, EnvFiles: valueFiles,
 		Labels: labels, Ports: cfg.PortMappings, Volumes: vols,
 		Memory: cfg.MemoryLimit, CPUs: cfg.CPULimit, Platform: cfg.Platform,
+		Init: strings.TrimSpace(initLabel) == "1", HostGateway: true, LogRotation: r.logRotation(ctx),
 	}
+	if !sideBySide {
+		spec.Live = docker.LiveAlias(r.r.UUID)
+	}
+	r.warnIfNoProxy(ctx, cfg.Domains)
+
+	// From here on containers change. Should GET.host die in the middle, its next start reads from
+	// this how to put things right (see Engine.settleInterrupted).
+	if err := r.e.Store.SetDeploymentPhase(r.d.ID, store.PhaseRollout); err != nil {
+		return fmt.Errorf("could not record the progress of the deployment: %w", err)
+	}
+	if stopFirst {
+		if portChanged {
+			r.log.Logf("The port changed: stopping the previous container first (expect a short interruption).")
+		} else {
+			r.log.Logf("Stopping the previous container first (host ports or volumes cannot be shared; expect a short interruption).")
+		}
+		if err := r.quiet(ctx, "docker stop -t 30 "+strings.Join(runningIDs, " ")+" >/dev/null", r.log); err != nil {
+			bringBack, cancel := cleanup()
+			r.ex.Run(bringBack, "docker start "+strings.Join(runningIDs, " ")+" >/dev/null", r.log)
+			cancel()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not stop the previous container: %w", err)
+		}
+	}
+	bringBackOld := func() {
+		if stopFirst {
+			r.log.Logf("Starting the previous container again.")
+			c, cancel := cleanup()
+			defer cancel()
+			r.ex.Run(c, "docker start "+strings.Join(runningIDs, " ")+" >/dev/null", r.log)
+		}
+	}
+	removeNew := func() {
+		c, cancel := cleanup()
+		defer cancel()
+		r.ex.Run(c, "docker rm -f -v "+q(newName)+" >/dev/null 2>&1", nil)
+	}
+
 	r.log.Logf("Starting container %s", newName)
-	r.quiet(ctx, "docker rm -f "+q(newName)+" >/dev/null 2>&1", nil)
+	r.quiet(ctx, "docker rm -f -v "+q(newName)+" >/dev/null 2>&1", nil) // left over from an interrupted attempt
 	if err := r.sh(ctx, spec.Command()); err != nil {
-		r.restartOld(oldIDs, cfg)
-		return fmt.Errorf("docker run failed: %w", err)
+		removeNew()
+		bringBackOld()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("the container could not be started: %w", err)
 	}
 	if err := r.waitHealthy(ctx, newName, cfg); err != nil {
-		r.log.Logf("New container is unhealthy — last log lines:")
-		r.quiet(context.Background(), "docker logs --tail 40 "+q(newName)+" 2>&1", r.log)
-		r.ex.Run(context.Background(), "docker rm -f "+q(newName), nil)
-		r.restartOld(oldIDs, cfg)
+		if ctx.Err() == nil {
+			r.log.Logf("The new container did not become healthy — its last log lines:")
+			c, cancel := cleanup()
+			r.ex.Run(c, "docker logs --tail 40 "+q(newName)+" 2>&1", r.log)
+			cancel()
+		}
+		removeNew()
+		bringBackOld()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
-	var toRemove []string
+
+	if sideBySide {
+		if err := r.quiet(ctx, docker.GoLive(r.r.UUID, newName), r.log); err != nil {
+			removeNew()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not connect the new container to the proxy's network: %w", err)
+		}
+	}
+	// The new container answers for the application: the deployment has succeeded, and what follows
+	// is tidying up. A start after a crash finishes that instead of undoing the deployment.
+	if err := r.e.Store.SetDeploymentPhase(r.d.ID, store.PhaseSwitched); err != nil {
+		log.Printf("deployment %s: could not record that the new container took over: %v", r.d.UUID, err)
+	}
+	if sideBySide {
+		r.log.Logf("The new container takes requests now.")
+	}
+
 	newID, _ := r.ex.Output(ctx, "docker inspect -f '{{.Id}}' "+q(newName))
+	var toRemove []string
 	for _, id := range oldIDs {
-		if !strings.HasPrefix(newID, id) {
+		if newID == "" || !strings.HasPrefix(newID, id) {
 			toRemove = append(toRemove, id)
 		}
 	}
 	if len(toRemove) > 0 {
-		if len(cfg.Domains) > 0 && sameRouting(ctx, r.ex, toRemove, labels) {
-			sleep(ctx, 3*time.Second) // let the proxy register the new container first
-		} else if len(cfg.Domains) > 0 {
-			r.log.Logf("Routing changed: switching traffic to the new container immediately.")
-		}
 		r.log.Logf("Removing %d previous container(s)", len(toRemove))
-		stop := "docker stop -t 15 "
-		if !sameRouting(ctx, r.ex, toRemove, labels) {
-			stop = "docker stop -t 2 "
-		}
-		r.quiet(ctx, stop+strings.Join(toRemove, " ")+" >/dev/null; docker rm -f "+strings.Join(toRemove, " ")+" >/dev/null", r.log)
+		ids := strings.Join(toRemove, " ")
+		// The switch has happened: it is finished even if the deployment is cancelled at this point,
+		// or two versions would keep answering. docker stop lets the old container finish what it is
+		// working on; -v removes its anonymous volumes, which nothing can reach any more.
+		c, cancel := cleanup()
+		r.ex.Run(c, fmt.Sprintf("docker stop -t 15 %s >/dev/null 2>&1; docker rm -f -v %s >/dev/null", ids, ids), r.log)
+		cancel()
 	}
 	for _, d := range cfg.Domains {
 		r.log.Logf("Live at %s", d)
@@ -389,112 +711,163 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 	return nil
 }
 
-// sameRouting reports whether the old containers carry exactly the same Traefik labels as the new one.
-// Differing definitions under the same router names conflict in Traefik, so the overlap must be short.
-func sameRouting(ctx context.Context, ex executor.Executor, ids []string, labels []string) bool {
-	want := map[string]string{}
-	for _, l := range labels {
-		if k, v, ok := strings.Cut(l, "="); ok && strings.HasPrefix(k, "traefik.") {
-			want[k] = v
-		}
-	}
+// routedPort returns the container port the proxy sends requests to for the given containers (0 if
+// they carry no routes).
+func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
 	for _, id := range ids {
 		out, err := ex.Output(ctx, "docker inspect -f '{{json .Config.Labels}}' "+q(id))
 		if err != nil {
-			return false
+			continue
 		}
-		var got map[string]string
-		if json.Unmarshal([]byte(out), &got) != nil {
-			return false
+		var labels map[string]string
+		if json.Unmarshal([]byte(out), &labels) != nil {
+			continue
 		}
-		n := 0
-		for k, v := range got {
-			if strings.HasPrefix(k, "traefik.") {
-				if want[k] != v {
-					return false
-				}
-				n++
-			}
-		}
-		if n != len(want) {
-			return false
+		if p := docker.RoutedPort(labels); p != 0 {
+			return p
 		}
 	}
-	return true
+	return 0
 }
 
-func (r *run) restartOld(ids []string, cfg *docker.AppConfig) {
-	if len(ids) > 0 && len(cfg.PortMappings) > 0 {
-		r.log.Logf("Restarting the previous container.")
-		r.ex.Run(context.Background(), "docker start "+strings.Join(ids, " "), r.log)
+const (
+	startupWait   = 5 * time.Minute // for containers whose own health check is still "starting"
+	pollEvery     = 2 * time.Second
+	stablePolls   = 5 // consecutive good polls before a container without health check counts as up
+	maxRestarts   = 3
+	probeAttempts = 30
+)
+
+// containerState is what docker inspect says about a starting container.
+type containerState struct {
+	Status   string
+	Health   string // none | starting | healthy | unhealthy
+	Restarts int
+	ExitCode int
+}
+
+const inspectState = `'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.ExitCode}}'`
+
+func parseState(s string) (containerState, bool) {
+	p := strings.Split(strings.TrimSpace(s), "|")
+	if len(p) != 4 {
+		return containerState{}, false
+	}
+	restarts, _ := strconv.Atoi(p[2])
+	code, _ := strconv.Atoi(p[3])
+	return containerState{Status: p[0], Health: p[1], Restarts: restarts, ExitCode: code}, true
+}
+
+// verdict judges a starting container: done (it is up), failed (with a reason) or still undecided.
+func (s containerState) verdict() (up bool, failure string) {
+	switch {
+	case s.Status == "exited" || s.Status == "dead":
+		return false, fmt.Sprintf("the container exited during startup (exit code %d)", s.ExitCode)
+	case s.Restarts >= maxRestarts:
+		return false, fmt.Sprintf("the container keeps crashing (restarted %d times)", s.Restarts)
+	case s.Health == "unhealthy":
+		return false, "the container's health check reports unhealthy"
+	}
+	return s.Status == "running" && (s.Health == "none" || s.Health == "healthy"), ""
+}
+
+// waitRunning waits until a container is up: healthy by its own health check, or running without
+// restarts for a while when it has none.
+func (r *run) waitRunning(ctx context.Context, container string) error {
+	deadline := time.Now().Add(startupWait)
+	stable, lastRestarts := 0, 0
+	for {
+		out, err := r.ex.Output(ctx, "docker inspect -f "+inspectState+" "+q(container))
+		if err != nil {
+			return err
+		}
+		st, ok := parseState(out)
+		if !ok {
+			return fmt.Errorf("unexpected docker inspect output %q", out)
+		}
+		up, failure := st.verdict()
+		if failure != "" {
+			return fmt.Errorf("%s", failure)
+		}
+		if st.Restarts != lastRestarts {
+			stable, lastRestarts = 0, st.Restarts
+		}
+		if up {
+			stable++
+			if st.Health == "healthy" || stable >= stablePolls {
+				return nil
+			}
+		} else {
+			stable = 0
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the container did not become ready within %v", startupWait)
+		}
+		if err := sleep(ctx, pollEvery); err != nil {
+			return err
+		}
 	}
 }
 
 func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.AppConfig) error {
 	r.log.Logf("Waiting for the container to become healthy…")
-	stable := 0
-	for i := 0; i < 30; i++ {
-		out, err := r.ex.Output(ctx, "docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "+q(container))
-		if err != nil {
-			return err
-		}
-		f := strings.Fields(out)
-		if len(f) == 2 {
-			switch {
-			case f[0] == "exited" || f[0] == "dead":
-				return fmt.Errorf("container exited during startup")
-			case f[1] == "unhealthy":
-				return fmt.Errorf("container reported unhealthy")
-			case f[0] == "running" && (f[1] == "healthy" || f[1] == "none"):
-				stable++
-			default:
-				stable = 0
-			}
-		}
-		if stable >= 3 {
-			break
-		}
-		if err := sleep(ctx, 2*time.Second); err != nil {
-			return err
-		}
-	}
-	if stable < 3 {
-		return fmt.Errorf("container did not become ready in time")
+	if err := r.waitRunning(ctx, container); err != nil {
+		return err
 	}
 	if cfg.HealthPath == "" {
 		return nil
 	}
-	hp := "/" + strings.TrimLeft(cfg.HealthPath, "/")
-	probe := fmt.Sprintf("docker run --rm --network %s busybox:1.36 wget -q -O /dev/null -T 3 %s",
-		docker.Network, q(fmt.Sprintf("http://%s:%d%s", container, cfg.Port, hp)))
-	r.log.Logf("Health check: GET %s on port %d", hp, cfg.Port)
-	for i := 0; i < 20; i++ {
+	target := fmt.Sprintf("http://%s:%d%s", container, cfg.Port, cfg.HealthPath)
+	wget := "wget -q -O /dev/null -T 3 " + q(target)
+	var probe string
+	switch {
+	case r.quiet(ctx, "docker exec "+docker.ProxyContainer+" true", nil) == nil:
+		probe = "docker exec " + docker.ProxyContainer + " " + wget // the proxy is on the same network
+	case r.quiet(ctx, fmt.Sprintf("docker image inspect %[1]s >/dev/null 2>&1 || docker pull -q %[1]s >/dev/null 2>&1", docker.HelperImage), nil) == nil:
+		probe = fmt.Sprintf("docker run --rm --network %s %s %s %s", docker.Network, docker.LocalNames, docker.HelperImage, wget)
+	default:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.log.Logf("WARNING: skipping the HTTP health check: it needs the proxy to run, or the %s image.", docker.HelperImage)
+		return nil
+	}
+	r.log.Logf("Health check: GET %s on port %d", cfg.HealthPath, cfg.Port)
+	for i := 0; i < probeAttempts; i++ {
 		if r.quiet(ctx, probe, nil) == nil {
 			r.log.Logf("Health check passed.")
 			return nil
+		}
+		if out, err := r.ex.Output(ctx, "docker inspect -f "+inspectState+" "+q(container)); err == nil {
+			if st, ok := parseState(out); ok {
+				if _, failure := st.verdict(); failure != "" {
+					return fmt.Errorf("%s", failure)
+				}
+			}
 		}
 		if err := sleep(ctx, 3*time.Second); err != nil {
 			return err
 		}
 	}
-	return fmt.Errorf("health check %s failed", hp)
+	return fmt.Errorf("health check failed: %s did not answer with a success status on port %d", cfg.HealthPath, cfg.Port)
 }
 
+// pruneImages keeps the newest builds of an application for rollbacks and removes older ones.
 func (r *run) pruneImages(ctx context.Context, cfg *docker.AppConfig, current string) {
 	if cfg.Source == "image" {
 		return
 	}
-	out, err := r.ex.Output(ctx, "docker images --format '{{.Repository}}:{{.Tag}}' "+q("gh-"+r.r.UUID))
+	// newest first
+	out, err := r.ex.Output(ctx, "docker images --format '{{.Repository}}:{{.Tag}}' --filter reference="+q(docker.ContainerName(r.r.UUID)))
 	if err != nil {
 		return
 	}
 	kept := 0
 	for _, img := range strings.Fields(out) {
-		if img == current {
-			kept++
+		if strings.HasSuffix(img, ":<none>") {
 			continue
 		}
-		if kept < cfg.KeepImages {
+		if img == current || kept < cfg.KeepImages {
 			kept++
 			continue
 		}
@@ -514,67 +887,241 @@ func sleep(ctx context.Context, d time.Duration) error {
 // ---------------- compose projects (services & compose apps) ----------------
 
 type composeSpec struct {
-	dir         string
-	composeFile string
-	service     string
-	port        int
-	domains     []string
-	interp      map[string]string // .env for ${VAR} interpolation
-	runtimeEnv  map[string]string // injected into the main service via env_file (compose apps only)
-	build       bool
+	genDir  string            // where GET.host keeps the files it generates for this project
+	dir     string            // project directory (holds the compose file)
+	file    string            // compose file name inside dir
+	service string            // main service: receives domains and, with inject, the variables
+	port    int               // container port of the main service
+	domains []string          //
+	vars    map[string]string // available as ${VAR} in the compose file
+	inject  bool              // also set vars as environment of the main service
+	build   bool              // build images of services that have a build section
+}
+
+// composeApp deploys an application whose repository brings its own compose file. The checkout is
+// kept between deployments, so paths relative to the compose file (./data:/var/lib/app) keep pointing
+// at the same directory.
+func (r *run) composeApp(ctx context.Context, cfg *docker.AppConfig, vars map[string]string) error {
+	commit := r.d.CommitSHA
+	if r.d.RollbackOf != "" {
+		prev, err := r.e.Store.DeploymentByUUID(r.d.RollbackOf)
+		if err != nil || prev.ResourceID != r.r.ID || prev.CommitSHA == "" {
+			return fmt.Errorf("deployment %s has no commit to roll back to", r.d.RollbackOf)
+		}
+		commit = prev.CommitSHA
+		r.log.Logf("Rolling back to commit %s", commit)
+	}
+	appDir, err := areaDir(r.base, "apps", r.r.UUID)
+	if err != nil {
+		return err
+	}
+	repo := path.Join(appDir, "repo")
+	if _, err := r.checkout(ctx, cfg, repo, commit); err != nil {
+		return err
+	}
+	composeFile := path.Join(repo, strings.Trim(cfg.BaseDir, "/"), cfg.ComposePath)
+	if r.quiet(ctx, "test -f "+q(composeFile), nil) != nil {
+		return fmt.Errorf("%s not found in the repository (base directory %s)", cfg.ComposePath, cfg.BaseDir)
+	}
+	return r.composeProject(ctx, composeSpec{
+		genDir: appDir, dir: path.Dir(composeFile), file: path.Base(composeFile),
+		service: cfg.ComposeService, port: cfg.Port, domains: cfg.Domains, vars: vars, inject: true, build: true,
+	})
 }
 
 func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	if r.quiet(ctx, "docker compose version >/dev/null 2>&1", nil) != nil {
-		return fmt.Errorf("docker compose plugin is not available on this server")
+		return fmt.Errorf("the docker compose plugin is not available on this server")
 	}
 	project := docker.ContainerName(r.r.UUID)
 	interp := map[string]string{}
-	for k, v := range c.interp {
+	for k, v := range c.vars {
 		interp[k] = v
 	}
+	interp["GH_URL"], interp["GH_HOST"] = "http://localhost", "localhost"
 	if len(c.domains) > 0 {
 		interp["GH_URL"] = strings.TrimRight(c.domains[0], "/")
 		if u, err := url.Parse(c.domains[0]); err == nil {
 			interp["GH_HOST"] = u.Hostname()
 		}
-	} else {
-		interp["GH_URL"] = "http://localhost"
-		interp["GH_HOST"] = "localhost"
 	}
-	if err := r.ex.WriteFile(ctx, path.Join(c.dir, ".gethost.env"), []byte(docker.ComposeEnvFile(interp)), 0o600); err != nil {
+	envPath := path.Join(c.genDir, "compose.env")
+	overridePath := path.Join(c.genDir, "compose.override.yml")
+	resolved := path.Join(c.genDir, "compose.resolved.json")
+	defer func() { // all three hold the variables; the containers have them now
+		c, cancel := cleanup()
+		defer cancel()
+		r.ex.Run(c, "rm -f "+q(envPath)+" "+q(overridePath)+" "+q(resolved), nil)
+	}()
+	if err := r.ex.WriteFile(ctx, envPath, []byte(docker.ComposeEnvFile(interp)), 0o600); err != nil {
 		return err
 	}
-	override := docker.ComposeOverride(c.service, docker.TraefikLabels(project, c.domains, c.port), r.r.UUID)
-	if c.runtimeEnv != nil && c.service != "" {
-		content, _ := docker.EnvFile(c.runtimeEnv)
-		if err := r.ex.WriteFile(ctx, path.Join(c.dir, ".gethost.runtime.env"), []byte(content), 0o600); err != nil {
-			return err
+	files := docker.ComposeFiles{Project: project, Dir: c.dir, File: c.file, EnvFiles: []string{envPath}}
+	// compose stops reading the project's own .env once --env-file is given: pass it explicitly, first
+	if own := path.Join(c.dir, ".env"); r.quiet(ctx, "test -f "+q(own), nil) == nil {
+		files.EnvFiles = []string{own, envPath}
+	}
+
+	// Let compose resolve the file: this validates it and tells us which services exist.
+	resolve := "(umask 077 && " + files.Command("config --format json") + " > " + q(resolved) + ")"
+	if err := r.quiet(ctx, resolve, r.log); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		override = strings.Replace(override, "    labels:\n", "    env_file:\n      - .gethost.runtime.env\n    labels:\n", 1)
+		return fmt.Errorf("the compose file is not valid (see the message above): %w", err)
 	}
-	if err := r.ex.WriteFile(ctx, path.Join(c.dir, "docker-compose.gethost.yml"), []byte(override), 0o644); err != nil {
+	raw, err := r.ex.Output(ctx, "cat "+q(resolved)+"; rm -f "+q(resolved))
+	if err != nil {
 		return err
 	}
-	if err := r.quiet(ctx, docker.EnsureNetwork(), r.log); err != nil {
+	model, err := docker.ParseComposeModel(raw)
+	if err != nil {
 		return err
 	}
-	build := ""
+	main := c.service
+	if main == "" && len(model.Services) == 1 {
+		main = model.ServiceNames()[0]
+	}
+	if main == "" && len(c.domains) > 0 {
+		return fmt.Errorf("choose the compose service that should receive the domain (services: %s)", strings.Join(model.ServiceNames(), ", "))
+	}
+	spec := docker.OverrideSpec{UUID: r.r.UUID, Main: main, LogRotation: r.logRotation(ctx)}
+	if main != "" {
+		spec.Labels = docker.TraefikLabels(r.r.UUID, c.domains, c.port)
+		if c.inject {
+			spec.Env = c.vars
+		}
+		if len(c.domains) > 0 && !model.RoutableMain(main) {
+			r.log.Logf("WARNING: service %s uses network_mode, so it cannot join the networks of GET.host: its domains will not answer.", main)
+		}
+	}
+	override, err := docker.ComposeOverride(model, spec)
+	if err != nil {
+		return err
+	}
+	files.Override = overridePath
+	if err := r.ex.WriteFile(ctx, files.Override, []byte(override), 0o600); err != nil {
+		return err
+	}
+	if err := r.ensureNetwork(ctx); err != nil {
+		return err
+	}
+	r.warnIfNoProxy(ctx, c.domains)
+
+	r.log.Logf("Pulling images")
+	if err := r.sh(ctx, files.Command("pull --ignore-buildable")); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.log.Logf("Could not pull newer images; continuing with what is on the server.")
+	}
+	// Containers are created first and started second: in between, the main service joins the
+	// networks of GET.host (see docker.AttachMain), so it starts with all its networks in place.
+	create := "create --remove-orphans"
 	if c.build {
-		build = " --build"
+		create += " --build"
 	}
-	cmd := fmt.Sprintf("cd %s && docker compose -p %s --env-file .gethost.env -f %s -f docker-compose.gethost.yml up -d --remove-orphans%s",
-		q(c.dir), project, q(c.composeFile), build)
-	if err := r.sh(ctx, cmd); err != nil {
+	attach := func() error {
+		if main == "" || !model.RoutableMain(main) {
+			return nil
+		}
+		if err := r.quiet(ctx, docker.AttachMain(r.r.UUID, main), r.log); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not connect service %s to the networks of GET.host: %w", main, err)
+		}
+		return nil
+	}
+	r.log.Logf("Creating containers")
+	if err := r.sh(ctx, files.Command(create)); err != nil {
 		return err
 	}
-	r.log.Logf("Waiting for services to settle…")
-	sleep(ctx, 5*time.Second)
-	r.sh(ctx, fmt.Sprintf("docker compose -p %s ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'", project))
+	if err := attach(); err != nil {
+		return err
+	}
+	r.log.Logf("Starting services")
+	if err := r.sh(ctx, files.Command("up -d --remove-orphans")); err != nil {
+		return err
+	}
+	if err := attach(); err != nil { // a container that compose replaced while starting the project
+		return err
+	}
+	err = r.waitCompose(ctx, project)
+	r.quiet(ctx, fmt.Sprintf(`docker ps -a --filter label=%s=%s --format 'table {{.Label "%s"}}\t{{.State}}\t{{.Status}}'`,
+		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel), r.log)
+	if err != nil {
+		return err
+	}
 	for _, d := range c.domains {
 		r.log.Logf("Live at %s", d)
 	}
 	return nil
+}
+
+// waitCompose waits until every container of a compose project is up. Containers that finished
+// with exit code 0 (migrations, one-off setup jobs) count as done.
+func (r *run) waitCompose(ctx context.Context, project string) error {
+	r.log.Logf("Waiting for the services to come up…")
+	list := fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || docker inspect -f '{{index .Config.Labels "%s"}}|{{.Name}}|'%s $ids`,
+		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel, inspectState)
+	deadline := time.Now().Add(startupWait)
+	stable := 0
+	lastRestarts := -1
+	for {
+		out, err := r.ex.Output(ctx, list)
+		if err != nil {
+			return err
+		}
+		allUp, restarts, lines := true, 0, 0
+		for _, line := range strings.Split(out, "\n") {
+			p := strings.SplitN(strings.TrimSpace(line), "|", 3)
+			if len(p) != 3 {
+				continue
+			}
+			lines++
+			st, ok := parseState(p[2])
+			if !ok {
+				continue
+			}
+			restarts += st.Restarts
+			if st.Status == "exited" && st.ExitCode == 0 {
+				continue // a job that completed
+			}
+			up, failure := st.verdict()
+			if failure != "" {
+				name := strings.TrimPrefix(p[1], "/")
+				r.log.Logf("Service %s failed — its last log lines:", p[0])
+				c, cancel := cleanup()
+				r.ex.Run(c, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
+				cancel()
+				return fmt.Errorf("service %s: %s", p[0], failure)
+			}
+			if !up || st.Health == "starting" {
+				allUp = false
+			}
+		}
+		if lines == 0 {
+			return fmt.Errorf("docker compose started no containers")
+		}
+		if restarts != lastRestarts {
+			stable, lastRestarts = 0, restarts
+		}
+		if allUp {
+			stable++
+			if stable >= stablePolls {
+				return nil
+			}
+		} else {
+			stable = 0
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the services did not come up within %v", startupWait)
+		}
+		if err := sleep(ctx, pollEvery); err != nil {
+			return err
+		}
+	}
 }
 
 func (r *run) service(ctx context.Context) error {
@@ -585,12 +1132,18 @@ func (r *run) service(ctx context.Context) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	if r.d.RollbackOf != "" {
+		return fmt.Errorf("services cannot be rolled back: change the compose file and deploy again")
+	}
 	vars, _, err := r.vars()
 	if err != nil {
 		return err
 	}
-	dir := path.Join(r.ex.BaseDir(), "services", r.r.UUID)
-	if err := r.ex.WriteFile(ctx, path.Join(dir, "docker-compose.yml"), []byte(cfg.Compose), 0o644); err != nil {
+	dir, err := areaDir(r.base, "services", r.r.UUID)
+	if err != nil {
+		return err
+	}
+	if err := r.ex.WriteFile(ctx, path.Join(dir, "docker-compose.yml"), []byte(cfg.Compose), 0o600); err != nil {
 		return err
 	}
 	port := cfg.Port
@@ -598,8 +1151,8 @@ func (r *run) service(ctx context.Context) error {
 		port = 80
 	}
 	return r.composeProject(ctx, composeSpec{
-		dir: dir, composeFile: "docker-compose.yml", service: cfg.MainService,
-		port: port, domains: cfg.Domains, interp: vars,
+		genDir: dir, dir: dir, file: "docker-compose.yml", service: cfg.MainService,
+		port: port, domains: cfg.Domains, vars: vars,
 	})
 }
 
@@ -610,30 +1163,78 @@ func (r *run) database(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.log.Redact(cfg.Password)
-	r.log.Redact(cfg.RootPassword)
-	cmd, err := docker.DatabaseRun(r.r.UUID, cfg)
-	if err != nil {
+	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	r.log.Logf("Starting %s container", cfg.Engine)
-	if err := r.sh(ctx, cmd); err != nil {
+	if r.d.RollbackOf != "" {
+		return fmt.Errorf("databases cannot be rolled back: restore a backup instead")
+	}
+	r.log.Redact(cfg.Password)
+	r.log.Redact(cfg.RootPassword)
+	if err := r.ensureNetwork(ctx); err != nil {
 		return err
 	}
 	name := docker.ContainerName(r.r.UUID)
-	for i := 0; i < 15; i++ {
-		st, _ := r.ex.Output(ctx, "docker inspect -f '{{.State.Status}}' "+name)
-		if st == "running" && i >= 2 {
-			r.log.Logf("Database container is running.")
-			return nil
+	if r.quiet(ctx, "docker image inspect "+q(cfg.Image)+" >/dev/null 2>&1", nil) != nil {
+		r.log.Logf("Pulling image %s", cfg.Image)
+		if err := r.sh(ctx, "docker pull "+q(cfg.Image)); err != nil {
+			return err
 		}
-		if st == "exited" {
-			r.quiet(ctx, "docker logs --tail 30 "+name+" 2>&1", r.log)
-			return fmt.Errorf("database container exited")
-		}
-		sleep(ctx, 2*time.Second)
 	}
-	return fmt.Errorf("database did not start in time")
+	legacy := false
+	if cfg.Engine == "postgresql" {
+		out, err := r.ex.Output(ctx, docker.PostgresLegacyLayout(r.r.UUID, cfg.Image))
+		if err != nil {
+			return fmt.Errorf("could not inspect the data volume: %w", err)
+		}
+		legacy = strings.Contains(out, "legacy")
+	}
+	dir, err := areaDir(r.base, "databases", r.r.UUID)
+	if err != nil {
+		return err
+	}
+	envContent, _ := docker.EnvFile(docker.DatabaseEnv(cfg, legacy))
+	envPath := path.Join(dir, r.d.UUID+".env")
+	if err := r.ex.WriteFile(ctx, envPath, []byte(envContent), 0o600); err != nil {
+		return err
+	}
+	defer func() {
+		c, cancel := cleanup()
+		defer cancel()
+		r.ex.Run(c, "rm -f "+q(envPath), nil)
+	}()
+	cmd, err := docker.DatabaseRun(r.r.UUID, cfg, envPath, r.logRotation(ctx))
+	if err != nil {
+		return err
+	}
+	if r.quiet(ctx, "docker inspect "+q(name)+" >/dev/null 2>&1", nil) == nil {
+		r.log.Logf("Stopping the running %s container (the data volume is kept)", cfg.Engine)
+		if err := r.quiet(ctx, fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker rm -f -v %[1]s >/dev/null", q(name)), r.log); err != nil {
+			return err
+		}
+	}
+	r.log.Logf("Starting %s container", cfg.Engine)
+	if err := r.sh(ctx, cmd); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c, cancel := cleanup()
+		r.ex.Run(c, "docker rm -f -v "+q(name)+" >/dev/null 2>&1", nil) // a container that was created but could not start
+		cancel()
+		return fmt.Errorf("the database container could not be started (the data volume is untouched; fix the settings and deploy again): %w", err)
+	}
+	r.log.Logf("Waiting for the database to accept connections…")
+	if err := r.waitRunning(ctx, name); err != nil {
+		if ctx.Err() == nil {
+			r.log.Logf("The database did not become ready — its last log lines:")
+			c, cancel := cleanup()
+			r.ex.Run(c, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
+			cancel()
+		}
+		return err
+	}
+	r.log.Logf("Database is ready.")
+	return nil
 }
 
 // PublicHost picks the hostname shown in public connection strings.

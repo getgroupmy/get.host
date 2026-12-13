@@ -104,7 +104,8 @@ tr.click:hover td { background: var(--surface-2); }
 .s-running, .s-success, .s-ready { color: var(--ok); }
 .s-deploying, .s-queued, .s-restarting, .s-degraded { color: var(--warn); }
 .s-running.dot-pulse::before, .s-deploying::before, .s-queued::before { animation: pulse 1.4s infinite; }
-.s-failed, .s-exited, .s-unreachable, .s-no-docker { color: var(--danger); }
+.s-failed, .s-exited, .s-unhealthy, .s-unreachable, .s-no-docker { color: var(--danger); }
+/* stopped, cancelled and unknown keep the neutral colour of .badge */
 @keyframes pulse { 50% { opacity: .35; } }
 
 /* forms */
@@ -158,6 +159,10 @@ pre.log .ok { color: #86efac; }
 .kv dd { margin: 0; min-width: 0; }
 .env-row { display: grid; grid-template-columns: 1fr 2fr auto auto auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 .env-row .check { font-size: 12px; white-space: nowrap; }
+.env-val { min-width: 0; }
+.env-val textarea { min-height: 0; display: block; }
+/* a secret that is not being edited: dots, without being a password field (password managers would offer to save it) */
+.masked { -webkit-text-security: disc; }
 
 /* auth */
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
@@ -186,7 +191,9 @@ pre.log .ok { color: #86efac; }
   .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 10px 12px; }
   .brand { padding: 0 8px 0 0; }
   .nav { display: flex; flex-wrap: wrap; }
-  .sidebar .spacer, .sidebar .me { display: none; }
+  .sidebar .spacer { display: none; }
+  .sidebar .me { border-top: none; padding: 0; margin-left: auto; }
+  .sidebar .me span { display: none; }
   .main { padding: 20px 16px 40px; }
   .kv { grid-template-columns: 1fr; gap: 2px; }
   .kv dd { margin-bottom: 10px; }

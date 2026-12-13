@@ -1,9 +1,14 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -18,6 +23,7 @@ func (s *Server) authState(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"needs_setup": s.Store.CountUsers() == 0, "version": s.Version}
 	if err == nil {
 		out["user"] = u
+		out["instance_name"] = s.Store.Setting("instance_name", "")
 	}
 	writeJSON(w, 200, out)
 }
@@ -31,60 +37,184 @@ func (c *credentials) clean() {
 	c.Email = strings.ToLower(strings.TrimSpace(c.Email))
 }
 
-func validPassword(p string) bool { return len(p) >= 8 && len(p) <= 128 }
+// bcrypt reads at most 72 bytes of a password.
+const passwordRule = "the password must be 8 to 72 characters long"
+
+func validPassword(p string) bool { return len(p) >= 8 && len(p) <= 72 }
+
+func validEmail(e string) bool {
+	at := strings.LastIndexByte(e, '@')
+	return at > 0 && at < len(e)-1 && len(e) <= 254 && !strings.ContainsAny(e, " \t\r\n<>")
+}
+
+func hashPassword(p string) (string, error) {
+	h, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.DefaultCost)
+	return string(h), err
+}
 
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
-	if s.Store.CountUsers() > 0 {
-		writeErr(w, 403, "already set up")
-		return
-	}
 	var c credentials
 	if err := readJSON(r, &c); err != nil {
 		fail(w, err)
 		return
 	}
 	c.clean()
-	if !strings.Contains(c.Email, "@") || !validPassword(c.Password) {
-		writeErr(w, 400, "enter a valid email and a password of at least 8 characters")
+	if !validEmail(c.Email) || !validPassword(c.Password) {
+		writeErr(w, 400, "enter a valid email; "+passwordRule)
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(c.Password), bcrypt.DefaultCost)
-	u, err := s.Store.CreateUser(c.Email, string(hash), true)
+	hash, err := hashPassword(c.Password)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// one at a time: two simultaneous requests must not both find "no users yet"
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	if s.Store.CountUsers() > 0 {
+		writeErr(w, 403, "already set up")
+		return
+	}
+	u, err := s.Store.CreateUser(c.Email, hash, true)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	s.Store.Audit(u.Email, "setup", "instance")
-	s.startSession(w, r, u)
+	if err := s.startSession(w, r, u); err != nil {
+		fail(w, err)
+		return
+	}
+	s.markDevice(w, r, u.ID)
 	writeJSON(w, 200, u)
 }
 
-func (s *Server) tooManyAttempts(ip string) bool {
-	s.loginMu.Lock()
-	defer s.loginMu.Unlock()
-	cutoff := time.Now().Add(-15 * time.Minute)
-	recent := s.loginFail[ip][:0]
-	for _, t := range s.loginFail[ip] {
-		if t.After(cutoff) {
-			recent = append(recent, t)
-		}
-	}
-	s.loginFail[ip] = recent
-	return len(recent) >= 10
+// ---------------- login throttling ----------------
+
+const (
+	loginWindow      = 15 * time.Minute
+	loginMaxFailures = 10
+	loginMaxKeys     = 20000
+)
+
+// loginLimiter counts failed sign-ins per client. A client is an address, or a browser that has
+// signed in successfully before (see deviceID): behind a NAT or a proxy that hides addresses, many
+// people share one address, and strangers guessing passwords must not lock the owner out.
+type loginLimiter struct {
+	mu    sync.Mutex
+	fails map[string][]time.Time
 }
 
-func (s *Server) recordFailure(ip string) {
-	s.loginMu.Lock()
-	s.loginFail[ip] = append(s.loginFail[ip], time.Now())
-	s.loginMu.Unlock()
+func (l *loginLimiter) recent(key string, now time.Time) []time.Time {
+	list := l.fails[key]
+	keep := list[:0]
+	for _, t := range list {
+		if now.Sub(t) < loginWindow {
+			keep = append(keep, t)
+		}
+	}
+	if len(keep) == 0 {
+		delete(l.fails, key)
+		return nil
+	}
+	l.fails[key] = keep
+	return keep
+}
+
+func (l *loginLimiter) blocked(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.recent(key, time.Now())) >= loginMaxFailures {
+		return true
+	}
+	// so many different clients failing at once is an attack: admit no new ones until it subsides
+	_, known := l.fails[key]
+	return !known && len(l.fails) >= loginMaxKeys
+}
+
+func (l *loginLimiter) fail(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if l.fails == nil {
+		l.fails = map[string][]time.Time{}
+	}
+	if len(l.fails) >= loginMaxKeys/2 {
+		for k := range l.fails {
+			l.recent(k, now)
+		}
+	}
+	l.fails[key] = append(l.recent(key, now), now)
+}
+
+const deviceCookie = "gethost_device"
+
+func (s *Server) signDevice(id string, userID int64) string {
+	mac := hmac.New(sha256.New, s.DeviceKey)
+	mac.Write([]byte(id + "." + strconv.FormatInt(userID, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// deviceID returns the id of this browser if the given account signed in from it before, else "".
+// The cookie is bound to the account: having an account of one's own earns no extra guesses at
+// somebody else's password.
+func (s *Server) deviceID(r *http.Request, userID int64) string {
+	c, err := r.Cookie(deviceCookie)
+	if err != nil || len(s.DeviceKey) == 0 {
+		return ""
+	}
+	id, sig, found := strings.Cut(c.Value, ".")
+	if !found || len(id) != 32 || !hmac.Equal([]byte(sig), []byte(s.signDevice(id, userID))) {
+		return ""
+	}
+	return id
+}
+
+func (s *Server) markDevice(w http.ResponseWriter, r *http.Request, userID int64) {
+	if len(s.DeviceKey) == 0 || s.deviceID(r, userID) != "" {
+		return
+	}
+	id := store.RandomHex(16)
+	http.SetCookie(w, &http.Cookie{
+		Name: deviceCookie, Value: id + "." + s.signDevice(id, userID), Path: "/", HttpOnly: true,
+		Secure: secureRequest(r), SameSite: http.SameSiteLaxMode, MaxAge: 365 * 24 * 3600,
+	})
+}
+
+// limiterKey identifies who is trying to sign in to the account u (nil: no such account).
+func (s *Server) limiterKey(r *http.Request, u *store.User) string {
+	if u != nil {
+		if id := s.deviceID(r, u.ID); id != "" {
+			return "device:" + id
+		}
+	}
+	ip := net.ParseIP(s.clientIP(r))
+	if ip == nil {
+		return "addr:" + s.clientIP(r)
+	}
+	if ip.To4() == nil {
+		// one customer usually holds a whole /64
+		return "addr:" + ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return "addr:" + ip.String()
+}
+
+var (
+	dummyHashOnce sync.Once
+	dummyHash     []byte
+)
+
+// checkPassword takes the same time whether or not the account exists.
+func checkPassword(u *store.User, password string) bool {
+	if u == nil {
+		dummyHashOnce.Do(func() { dummyHash, _ = bcrypt.GenerateFromPassword([]byte("no such account"), bcrypt.DefaultCost) })
+		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
-	if s.tooManyAttempts(ip) {
-		writeErr(w, 429, "too many failed attempts, try again in 15 minutes")
-		return
-	}
 	var c credentials
 	if err := readJSON(r, &c); err != nil {
 		fail(w, err)
@@ -92,24 +222,43 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	c.clean()
 	u, err := s.Store.UserByEmail(c.Email)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(c.Password)) != nil {
-		s.recordFailure(ip)
+	if err != nil {
+		u = nil
+	}
+	key := s.limiterKey(r, u)
+	if s.limiter.blocked(key) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow.Seconds())))
+		writeErr(w, 429, "too many failed attempts, try again in 15 minutes")
+		return
+	}
+	if !checkPassword(u, c.Password) {
+		s.limiter.fail(key)
 		writeErr(w, 401, "invalid email or password")
 		return
 	}
-	s.startSession(w, r, u)
-	s.Store.Audit(u.Email, "login", ip)
+	if err := s.startSession(w, r, u); err != nil {
+		fail(w, err)
+		return
+	}
+	s.markDevice(w, r, u.ID)
+	s.Store.Audit(u.Email, "login", s.clientIP(r))
 	writeJSON(w, 200, u)
 }
 
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) {
+func secureRequest(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+}
+
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	tok := store.RandomHex(32)
-	s.Store.CreateSession(hashToken(tok), u.ID, sessionTTL)
+	if err := s.Store.CreateSession(hashToken(tok), u.ID, sessionTTL); err != nil {
+		return err
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
-		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-		SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds()),
+		Secure: secureRequest(r), SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds()),
 	})
+	return nil
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +266,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		s.Store.DeleteSession(hashToken(c.Value))
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	writeJSON(w, 200, ok)
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -129,18 +278,37 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, u *store
 		fail(w, err)
 		return
 	}
-	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(body.Current)) != nil {
+	key := "password:" + strconv.FormatInt(u.ID, 10)
+	if s.limiter.blocked(key) {
+		writeErr(w, 429, "too many failed attempts, try again in 15 minutes")
+		return
+	}
+	if !checkPassword(u, body.Current) {
+		s.limiter.fail(key)
 		writeErr(w, 400, "current password is wrong")
 		return
 	}
 	if !validPassword(body.New) {
-		writeErr(w, 400, "new password must be at least 8 characters")
+		writeErr(w, 400, passwordRule)
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(body.New), bcrypt.DefaultCost)
-	s.Store.UpdatePassword(u.ID, string(hash))
+	hash, err := hashPassword(body.New)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.Store.UpdatePassword(u.ID, hash); err != nil {
+		fail(w, err)
+		return
+	}
+	// whoever else is signed in with the old password is signed out
+	keep := ""
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		keep = hashToken(c.Value)
+	}
+	s.Store.DeleteUserSessions(u.ID, keep)
 	s.Store.Audit(u.Email, "change password", u.Email)
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	writeJSON(w, 200, ok)
 }
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -162,12 +330,16 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	body.clean()
-	if !strings.Contains(body.Email, "@") || !validPassword(body.Password) {
-		writeErr(w, 400, "enter a valid email and a password of at least 8 characters")
+	if !validEmail(body.Email) || !validPassword(body.Password) {
+		writeErr(w, 400, "enter a valid email; "+passwordRule)
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
-	nu, err := s.Store.CreateUser(body.Email, string(hash), body.IsAdmin)
+	hash, err := hashPassword(body.Password)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	nu, err := s.Store.CreateUser(body.Email, hash, body.IsAdmin)
 	if err != nil {
 		fail(w, err)
 		return
@@ -182,12 +354,17 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, u *store.Use
 		writeErr(w, 400, "you cannot delete yourself")
 		return
 	}
+	target, err := s.Store.UserByID(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	if err := s.Store.DeleteUser(id); err != nil {
 		fail(w, err)
 		return
 	}
-	s.Store.Audit(u.Email, "delete user", strconv.FormatInt(id, 10))
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	s.Store.Audit(u.Email, "delete user", target.Email)
+	writeJSON(w, 200, ok)
 }
 
 func (s *Server) listTokens(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -203,12 +380,17 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *store.Us
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := readJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
-		writeErr(w, 400, "name is required")
+	if err := readJSON(r, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	body.Name = strings.TrimSpace(body.Name)
+	if body.Name == "" || len(body.Name) > 100 {
+		writeErr(w, 400, "give the token a name (up to 100 characters)")
 		return
 	}
 	tok := "gh_" + store.RandomHex(24)
-	if err := s.Store.CreateAPIToken(u.ID, strings.TrimSpace(body.Name), hashToken(tok)); err != nil {
+	if err := s.Store.CreateAPIToken(u.ID, body.Name, hashToken(tok)); err != nil {
 		fail(w, err)
 		return
 	}
@@ -218,6 +400,10 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, u *store.Us
 
 func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request, u *store.User) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	s.Store.DeleteAPIToken(u.ID, id)
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	if err := s.Store.DeleteAPIToken(u.ID, id); err != nil {
+		fail(w, err)
+		return
+	}
+	s.Store.Audit(u.Email, "revoke API token", strconv.FormatInt(id, 10))
+	writeJSON(w, 200, ok)
 }

@@ -3,41 +3,46 @@ package api
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/getgroupmy/get.host/internal/deploy"
-	"github.com/getgroupmy/get.host/internal/notify"
+	"github.com/getgroupmy/get.host/internal/docker"
 	"github.com/getgroupmy/get.host/internal/store"
 )
 
 type Server struct {
-	Store    *store.Store
-	Engine   *deploy.Engine
-	Notifier *notify.Notifier
-	Web      fs.FS
-	Port     int
-	Version  string
+	Store   *store.Store
+	Engine  *deploy.Engine
+	Web     fs.FS
+	Port    int
+	Version string
 
-	mux       *http.ServeMux
-	loginMu   sync.Mutex
-	loginFail map[string][]time.Time
+	// ProxySecret is what GET.host's own proxy sends along (see docker.ProxyHeader); requests that
+	// carry it are believed about the client address in X-Forwarded-For.
+	ProxySecret string
+	// TrustedProxies are the addresses of other reverse proxies the operator put in front of GET.host.
+	TrustedProxies []*net.IPNet
+	// DeviceKey signs the cookie that marks a browser as one that has signed in before.
+	DeviceKey []byte
+
+	limiter loginLimiter
+	setupMu sync.Mutex
 }
 
-type ctxKey struct{}
-
 func (s *Server) Handler() http.Handler {
-	s.loginFail = map[string][]time.Time{}
 	m := http.NewServeMux()
-	s.mux = m
 
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 
@@ -85,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	a("PUT /api/servers/{uuid}", s.updateServer)
 	a("DELETE /api/servers/{uuid}", s.deleteServer)
 	a("POST /api/servers/{uuid}/validate", s.validateServer)
+	a("POST /api/servers/{uuid}/forget-host-key", s.forgetHostKey)
 	a("POST /api/servers/{uuid}/install-docker", s.installDocker)
 	a("POST /api/servers/{uuid}/proxy/start", s.startProxy)
 	a("POST /api/servers/{uuid}/proxy/stop", s.stopProxy)
@@ -120,19 +126,28 @@ func (s *Server) Handler() http.Handler {
 	a("GET /api/backups/{uuid}/download", s.downloadBackup)
 	a("DELETE /api/backups/{uuid}", s.deleteBackup)
 
+	// anything else below /api and /webhooks is an error, not the dashboard
+	notFound := func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "not found") }
+	m.HandleFunc("/api/", notFound)
+	m.HandleFunc("/webhooks/", notFound)
+
 	// dashboard (single page app)
 	static := http.FileServer(http.FS(s.Web))
-	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
 		if r.URL.Path != "/" {
 			if _, err := fs.Stat(s.Web, strings.TrimPrefix(r.URL.Path, "/")); err == nil {
-				w.Header().Set("Cache-Control", "no-cache")
 				static.ServeHTTP(w, r)
 				return
 			}
 		}
 		b, _ := fs.ReadFile(s.Web, "index.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
 		w.Write(b)
 	})
 
@@ -144,7 +159,9 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "+
+			"connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		h.ServeHTTP(w, r)
 	})
 }
@@ -189,12 +206,13 @@ func (s *Server) auth(h func(http.ResponseWriter, *http.Request, *store.User), a
 			return
 		}
 		// CSRF: cookie-authenticated mutations must carry the custom header set by the dashboard.
-		if !viaToken && r.Method != http.MethodGet && r.Header.Get("X-GetHost") != "1" {
+		// A page on another origin cannot add it without a CORS preflight, which GET.host never grants.
+		if !viaToken && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-GetHost") != "1" {
 			writeErr(w, 403, "missing X-GetHost header")
 			return
 		}
 		if adminOnly && !u.IsAdmin {
-			writeErr(w, 403, "admin only")
+			writeErr(w, 403, "only administrators can do this")
 			return
 		}
 		h(w, r, u)
@@ -205,6 +223,7 @@ func (s *Server) auth(h func(http.ResponseWriter, *http.Request, *store.User), a
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }
@@ -213,28 +232,105 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// fail answers with the status that fits the error.
 func fail(w http.ResponseWriter, err error) {
-	if errors.Is(err, store.ErrNotFound) {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, 404, "not found")
-		return
+	case errors.Is(err, deploy.ErrBusy), errors.Is(err, deploy.ErrBackupRunning):
+		writeErr(w, 409, err.Error())
+	case errors.As(err, &tooLarge):
+		writeErr(w, 413, "request body too large")
+	case errors.Is(err, io.EOF):
+		writeErr(w, 400, "the request has no JSON body")
+	default:
+		writeErr(w, 400, err.Error())
 	}
-	writeErr(w, 400, err.Error())
 }
 
 func readJSON(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
 	if err := dec.Decode(v); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) || errors.Is(err, io.EOF) {
+			return err
+		}
 		return errors.New("invalid JSON body: " + err.Error())
 	}
 	return nil
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+// readOptionalJSON is readJSON for requests that may come without a body.
+func readOptionalJSON(r *http.Request, v any) error {
+	if err := readJSON(r, v); err != nil && !errors.Is(err, io.EOF) {
+		return err
 	}
-	return host
+	return nil
+}
+
+// clientIP is the address a request came from. Forwarding headers are believed only from GET.host's
+// own proxy and from proxies the operator listed; anyone else could put any address in them.
+func (s *Server) clientIP(r *http.Request) string {
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	if !s.fromTrustedProxy(r, peer) {
+		return peer
+	}
+	// the last entry is what the trusted proxy itself saw; earlier ones are the client's own claims
+	values := r.Header.Values("X-Forwarded-For")
+	if len(values) == 0 {
+		return peer
+	}
+	parts := strings.Split(values[len(values)-1], ",")
+	if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+		return ip.String()
+	}
+	return peer
+}
+
+func (s *Server) fromTrustedProxy(r *http.Request, peer string) bool {
+	if s.ProxySecret != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get(docker.ProxyHeader)), []byte(s.ProxySecret)) == 1 {
+		return true
+	}
+	if ip := net.ParseIP(peer); ip != nil {
+		for _, n := range s.TrustedProxies {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ParseTrustedProxies reads a comma-separated list of addresses and networks (10.0.0.0/8, 127.0.0.1).
+func ParseTrustedProxies(list string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, item := range strings.Split(list, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if !strings.Contains(item, "/") {
+			ip := net.ParseIP(item)
+			if ip == nil {
+				return nil, errors.New("invalid trusted proxy address " + item)
+			}
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			item = ip.String() + "/" + strconv.Itoa(bits)
+		}
+		_, n, err := net.ParseCIDR(item)
+		if err != nil {
+			return nil, errors.New("invalid trusted proxy network " + item)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // streamWriter flushes command output to the client as it arrives.
@@ -253,6 +349,7 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 
 func newStream(w http.ResponseWriter) *streamWriter {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	f, _ := w.(http.Flusher)
 	return &streamWriter{w: w, f: f}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -18,11 +19,23 @@ var ErrNotFound = errors.New("not found")
 
 type Store struct{ DB *sql.DB }
 
+// Open opens (and migrates) the database. The file holds secrets (SSH keys, environment
+// variables, database passwords), so it is created readable by the owner only.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		f.Close()
+		os.Chmod(path, 0o600)
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
+	// One connection: SQLite has a single writer anyway, and this keeps every query serialised.
+	// Never run a second query while iterating over the rows of another one.
 	db.SetMaxOpenConns(1)
 	s := &Store{DB: db}
 	if err := s.migrate(); err != nil {
@@ -70,6 +83,18 @@ var migrations = []string{
 		filename TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
 		created_at TIMESTAMP NOT NULL)`,
 	`CREATE TABLE audit_log (id INTEGER PRIMARY KEY, user_email TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
+	// Deployment logs live in their own append-only table: the dashboard follows them with a
+	// cursor, and listing deployments no longer reads megabytes of log text.
+	`CREATE TABLE deployment_logs (id INTEGER PRIMARY KEY AUTOINCREMENT,
+		deployment_id INTEGER NOT NULL REFERENCES deployments(id) ON DELETE CASCADE, chunk TEXT NOT NULL)`,
+	`CREATE INDEX deployment_logs_deployment ON deployment_logs(deployment_id, id)`,
+	`INSERT INTO deployment_logs(deployment_id, chunk) SELECT id, logs FROM deployments WHERE logs <> '' ORDER BY id`,
+	`ALTER TABLE deployments DROP COLUMN logs`,
+	// The SSH host key seen on first connect; later connections must present the same key.
+	`ALTER TABLE servers ADD COLUMN host_key TEXT NOT NULL DEFAULT ''`,
+	`CREATE INDEX backups_resource ON backups(resource_id, id DESC)`,
+	// How far the rollout of an application got (see Deployment.Phase).
+	`ALTER TABLE deployments ADD COLUMN phase TEXT NOT NULL DEFAULT ''`,
 }
 
 func (s *Store) migrate() error {
@@ -102,16 +127,13 @@ func (s *Store) migrate() error {
 
 // NewUUID returns a short, URL-safe, lowercase random identifier (also used in container names).
 func NewUUID() string {
-	b := make([]byte, 10)
-	rand.Read(b)
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-	out := make([]byte, len(b)*2)
-	for i := range out {
-		var r [1]byte
-		rand.Read(r[:])
-		out[i] = alphabet[int(r[0])%len(alphabet)]
+	b := make([]byte, 16)
+	rand.Read(b)
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
 	}
-	return string(out[:16])
+	return string(b)
 }
 
 func RandomHex(n int) string {
@@ -156,6 +178,12 @@ func (s *Store) Settings() map[string]string {
 
 func (s *Store) Audit(email, action, target string) {
 	s.DB.Exec(`INSERT INTO audit_log(user_email, action, target, created_at) VALUES(?,?,?,?)`, email, action, target, now())
+}
+
+// Prune removes expired sessions and keeps the audit log bounded.
+func (s *Store) Prune() {
+	s.DB.Exec(`DELETE FROM sessions WHERE expires_at < ?`, now())
+	s.DB.Exec(`DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - 5000`)
 }
 
 type AuditEntry struct {

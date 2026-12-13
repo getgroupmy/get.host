@@ -32,20 +32,34 @@ else
   say "Docker $(docker version --format '{{.Server.Version}}') detected ($(docker info --format '{{.OperatingSystem}}'))"
 fi
 docker compose version >/dev/null 2>&1 || warn "docker compose plugin missing — needed for services and compose apps."
-command -v git >/dev/null || { warn "git missing — installing Xcode command line tools"; xcode-select --install || true; }
+# /usr/bin/git exists on every Mac; it only works once the command line tools are installed
+git --version >/dev/null 2>&1 || { warn "git is not usable yet — installing the Xcode command line tools (needed to deploy from git)"; xcode-select --install || true; }
 
 # 2. Build
 if ! command -v go >/dev/null; then
+  if ! command -v brew >/dev/null; then
+    echo "Go is needed to build GET.host. Install it from https://go.dev/dl/ (or install Homebrew) and run this script again."
+    exit 1
+  fi
   say "Installing Go with Homebrew"
   brew install go
 fi
-say "Building GET.host for darwin/arm64"
+say "Building GET.host for darwin/$(uname -m)"
 mkdir -p "$PREFIX/bin" "$PREFIX/logs"
-(cd "$REPO" && CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$(git describe --tags --always 2>/dev/null || echo dev)" -o "$PREFIX/bin/gethost" ./cmd/gethost)
+chmod 700 "$PREFIX"   # holds the database, deploy keys and backups
+# built next to its destination and moved into place, so a running GET.host keeps its own file until it is restarted
+if ! (cd "$REPO" && CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$(git describe --tags --always 2>/dev/null || echo dev)" -o "$PREFIX/bin/gethost.new" ./cmd/gethost); then
+  warn "The build failed. GET.host needs Go 1.26 or newer; this Mac has: $(go version 2>/dev/null || echo unknown)"
+  echo "    With Homebrew:  brew upgrade go"
+  exit 1
+fi
+mv -f "$PREFIX/bin/gethost.new" "$PREFIX/bin/gethost"
 
 # 3. launchd agent (starts at login, restarts on crash)
 say "Writing $PLIST"
 mkdir -p "$HOME/Library/LaunchAgents"
+# ExitTimeOut: GET.host winds down running deployments when it is stopped; launchd would kill it
+# after 20 seconds otherwise.
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -65,6 +79,7 @@ cat > "$PLIST" <<PL
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$PREFIX/logs/gethost.log</string>
   <key>StandardErrorPath</key><string>$PREFIX/logs/gethost.log</string>
@@ -72,13 +87,30 @@ cat > "$PLIST" <<PL
 </plist>
 PL
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-launchctl kickstart -k "gui/$(id -u)/$LABEL"
-sleep 2
+DOMAIN="gui/$(id -u)"
+if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+  say "Stopping the running GET.host (deployments in progress are cancelled)"
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  # bootout returns before the old process is gone (it gets up to 60 seconds); starting the new
+  # one too early fails
+  for _ in $(seq 1 90); do
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+    sleep 1
+  done
+fi
+launchctl bootstrap "$DOMAIN" "$PLIST"
 
 IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo localhost)"
-say "GET.host is running."
+started=""
+for _ in $(seq 1 30); do
+  if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/healthz" 2>/dev/null; then started=1; break; fi
+  sleep 1
+done
+if [ -n "$started" ]; then
+  say "GET.host is running."
+else
+  warn "GET.host did not answer on port $PORT yet. Look at the log: tail -n 50 $PREFIX/logs/gethost.log"
+fi
 echo
 echo "    Dashboard:   http://localhost:$PORT   (from other devices: http://$IP:$PORT)"
 echo "    Logs:        tail -f $PREFIX/logs/gethost.log"
@@ -89,4 +121,8 @@ echo "  • Keep it awake:            sudo pmset -a sleep 0 disksleep 0 autorest
 echo "  • Log in automatically:     System Settings → Users & Groups → Automatically log in as…"
 echo "    (launchd agents and OrbStack/Docker Desktop start with your login session)"
 echo "  • Start Docker at login:    OrbStack/Docker Desktop → Settings → Start at login"
-echo "  • In GET.host: Servers → this Mac → Edit → set the address to $IP, then Start proxy."
+echo "  • Give this Mac a fixed address in your router (DHCP reservation): generated app addresses contain $IP"
+echo "  • If the macOS firewall asks whether gethost may accept incoming connections: allow it"
+echo "  • If macOS asks whether gethost may find devices on your local network: allow it"
+echo "    (needed to reach other machines on your network, for example a server added over SSH)"
+echo "  • In GET.host: Servers → this Mac → Start proxy"

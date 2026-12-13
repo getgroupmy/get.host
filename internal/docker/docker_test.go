@@ -1,72 +1,760 @@
 package docker
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
 
+// routingName returns the name that the routers, the service and the middlewares of a label set share.
+func routingName(t *testing.T, labels []string) string {
+	t.Helper()
+	for _, l := range labels {
+		if k, _, _ := strings.Cut(l, "="); strings.HasPrefix(k, "traefik.http.services.") {
+			return strings.TrimSuffix(strings.TrimPrefix(k, "traefik.http.services."), ".loadbalancer.server.url")
+		}
+	}
+	t.Fatalf("no service in %v", labels)
+	return ""
+}
+
 func TestTraefikLabelsHTTPS(t *testing.T) {
-	l := strings.Join(TraefikLabels("gh-abc", []string{"https://app.example.com/api"}, 3000), "\n")
+	labels := TraefikLabels("abc", []string{"https://app.example.com/api"}, 3000)
+	n := routingName(t, labels)
+	if !regexp.MustCompile(`^gh-abc-[0-9a-f]{8}$`).MatchString(n) {
+		t.Fatalf("routing name %q", n)
+	}
+	l := strings.Join(labels, "\n")
 	for _, want := range []string{
-		"traefik.http.routers.gh-abc-0.rule=Host(`app.example.com`) && PathPrefix(`/api`)",
-		"traefik.http.routers.gh-abc-0.tls.certresolver=letsencrypt",
-		"traefik.http.routers.gh-abc-0-http.middlewares=gh-redirect-https",
-		"traefik.http.services.gh-abc.loadbalancer.server.port=3000",
-		"traefik.http.middlewares.gh-abc-strip-0.stripprefix.prefixes=/api",
+		"traefik.http.routers." + n + "-0.rule=Host(`app.example.com`) && PathPrefix(`/api`)",
+		"traefik.http.routers." + n + "-0.tls.certresolver=letsencrypt",
+		"traefik.http.routers." + n + "-0-http.middlewares=" + n + "-redirect",
+		"traefik.http.routers." + n + "-0.middlewares=" + n + "-retry," + n + "-gzip," + n + "-strip-0",
+		// requests go to the resource's live name, never to the address of one container
+		"traefik.http.services." + n + ".loadbalancer.server.url=http://gh-abc-live:3000",
+		"traefik.http.middlewares." + n + "-strip-0.stripprefix.prefixes=/api",
+		"traefik.http.middlewares." + n + "-gzip.compress.excludedcontenttypes=text/event-stream",
 	} {
 		if !strings.Contains(l, want) {
 			t.Errorf("missing label %q in\n%s", want, l)
 		}
 	}
+	if strings.Contains(l, "server.port") || strings.Contains(l, "traefik.docker.network") {
+		t.Errorf("labels must not route by container address:\n%s", l)
+	}
+	// every name belongs to this resource and this set of definitions
+	for _, line := range strings.Split(l, "\n") {
+		for _, kind := range []string{"middlewares", "routers", "services"} {
+			if strings.HasPrefix(line, "traefik.http."+kind+".") && !strings.HasPrefix(line, "traefik.http."+kind+"."+n) {
+				t.Errorf("not scoped to the resource: %s", line)
+			}
+		}
+	}
 	if TraefikLabels("x", nil, 80) != nil {
 		t.Error("no domains should yield no labels")
+	}
+	for _, want := range []string{
+		"traefik.http.middlewares." + n + "-redirect.redirectscheme.scheme=https",
+		"traefik.http.middlewares." + n + "-redirect.redirectscheme.permanent=true",
+	} {
+		if strings.Count(l, want) != 1 {
+			t.Errorf("label %q should appear once in\n%s", want, l)
+		}
+	}
+	if strings.Contains(l, "redirectscheme.port") {
+		t.Errorf("a domain without a port redirects to the standard one:\n%s", l)
+	}
+	plain := strings.Join(TraefikLabels("abc", []string{"http://app.localhost:8080"}, 80), "\n")
+	if !strings.Contains(plain, "rule=Host(`app.localhost`)") || strings.Contains(plain, "certresolver") || strings.Contains(plain, "redirect") {
+		t.Errorf("plain http domain: %s", plain)
+	}
+	// Traefik sends redirects to port 443 unless told otherwise
+	portedLabels := TraefikLabels("abc", []string{"https://a.example.com:8443", "https://b.example.com:8443", "https://c.example.com", "https://d.example.com:443"}, 80)
+	p := routingName(t, portedLabels)
+	ported := strings.Join(portedLabels, "\n")
+	for want, count := range map[string]int{
+		"traefik.http.middlewares." + p + "-redirect-8443.redirectscheme.port=8443":    1,
+		"traefik.http.middlewares." + p + "-redirect-8443.redirectscheme.scheme=https": 1,
+		"traefik.http.middlewares." + p + "-redirect.redirectscheme.scheme=https":      1,
+		"traefik.http.routers." + p + "-0-http.middlewares=" + p + "-redirect-8443":    1,
+		"traefik.http.routers." + p + "-1-http.middlewares=" + p + "-redirect-8443":    1,
+		"traefik.http.routers." + p + "-2-http.middlewares=" + p + "-redirect\n":       1,
+		"traefik.http.routers." + p + "-3-http.middlewares=" + p + "-redirect\n":       1,
+		"redirectscheme.port=":         1,
+		"rule=Host(`a.example.com`)\n": 2,
+	} {
+		if got := strings.Count(ported+"\n", want); got != count {
+			t.Errorf("%q appears %d times, want %d, in\n%s", want, got, count, ported)
+		}
+	}
+}
+
+// While a deployment replaces a container, the old and the new one run side by side and the proxy
+// reads the labels of both: a name that the two define differently is dropped.
+func TestTraefikLabelsNeverDefineOneNameTwice(t *testing.T) {
+	base := TraefikLabels("abc", []string{"https://a.example.com"}, 3000)
+	again := TraefikLabels("abc", []string{"https://a.example.com"}, 3000)
+	if strings.Join(base, "\n") != strings.Join(again, "\n") {
+		t.Error("unchanged settings must give identical labels")
+	}
+	names := map[string]bool{routingName(t, base): true}
+	for _, other := range [][]string{
+		TraefikLabels("abc", []string{"https://a.example.com", "https://b.example.com"}, 3000), // a domain added
+		TraefikLabels("abc", []string{"http://a.example.com"}, 3000),                           // scheme changed
+		TraefikLabels("abc", []string{"https://a.example.com/x"}, 3000),                        // path added
+		TraefikLabels("abc", []string{"https://a.example.com"}, 8080),                          // port changed
+	} {
+		n := routingName(t, other)
+		if names[n] {
+			t.Errorf("different settings share the name %s", n)
+		}
+		names[n] = true
+	}
+	if other := routingName(t, TraefikLabels("abd", []string{"https://a.example.com"}, 3000)); !strings.HasPrefix(other, "gh-abd-") {
+		t.Errorf("names start with the resource they belong to: %s", other)
+	}
+}
+
+func TestRoutedPort(t *testing.T) {
+	labels := map[string]string{}
+	for _, l := range TraefikLabels("abc", []string{"https://a.example.com"}, 3000) {
+		k, v, _ := strings.Cut(l, "=")
+		labels[k] = v
+	}
+	if got := RoutedPort(labels); got != 3000 {
+		t.Errorf("port %d", got)
+	}
+	// containers started before requests were sent to the live name
+	if got := RoutedPort(map[string]string{"traefik.enable": "true", "traefik.http.services.gh-abc.loadbalancer.server.port": "8080"}); got != 8080 {
+		t.Errorf("port of an older container: %d", got)
+	}
+	if got := RoutedPort(map[string]string{"host.get.managed": "true"}); got != 0 {
+		t.Errorf("no routes: %d", got)
+	}
+}
+
+func TestNormalizeDomain(t *testing.T) {
+	cases := map[string]string{
+		"app.example.com":                 "https://app.example.com",
+		" App.Example.com/ ":              "https://app.example.com",
+		"https://app.example.com/api/":    "https://app.example.com/api",
+		"http://app.example.com":          "http://app.example.com",
+		"myapp.local":                     "http://myapp.local",
+		"blog.127.0.0.1.sslip.io":         "http://blog.127.0.0.1.sslip.io",
+		"192.168.1.20":                    "http://192.168.1.20",
+		"localhost:8080/x":                "http://localhost:8080/x",
+		"macmini":                         "http://macmini",
+		"https://blog.127.0.0.1.sslip.io": "https://blog.127.0.0.1.sslip.io",
+	}
+	for in, want := range cases {
+		if got := NormalizeDomain(in); got != want {
+			t.Errorf("NormalizeDomain(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if DomainKey("https://A.example.com/x/") != DomainKey("http://a.example.com/x") {
+		t.Error("the same host and path must collide regardless of scheme")
 	}
 }
 
 func TestAppValidate(t *testing.T) {
-	ok := &AppConfig{Source: "git", GitURL: "https://github.com/a/b.git", Domains: []string{"https://a.example.com"}}
-	ok.Normalize()
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("valid config rejected: %v", err)
+	good := []AppConfig{
+		{Source: "git", GitURL: "https://github.com/a/b.git", Domains: []string{"a.example.com", "https://b.example.com/api"}},
+		{Source: "git", GitURL: "git@github.com:a/b.git", Branch: "feature/x-1", DockerfilePath: ".docker/Dockerfile", BaseDir: "/apps/web"},
+		{Source: "git", GitURL: "ssh://git@gitlab.example.com:2222/a/b.git"},
+		{Source: "git", GitURL: "/srv/git/site.git", Volumes: []string{"data:/data", "/srv/files:/files:ro"}, PortMappings: []string{"127.0.0.1:8080:80", "53:53/udp"}},
+		{Source: "image", Image: "ghcr.io/user/app:1.2", HealthPath: "healthz"},
+	}
+	for i, c := range good {
+		c.Normalize()
+		if err := c.Validate(); err != nil {
+			t.Errorf("good case %d rejected: %v", i, err)
+		}
 	}
 	bad := []AppConfig{
 		{Source: "git", GitURL: "--upload-pack=evil"},
+		{Source: "git", GitURL: "ext::sh -c evil"},
 		{Source: "git", GitURL: "https://x/y", Branch: "main; rm -rf /"},
+		{Source: "git", GitURL: "https://x/y", Branch: "-x"},
 		{Source: "git", GitURL: "https://x/y", BaseDir: "../../etc"},
+		{Source: "git", GitURL: "https://x/y", DockerfilePath: "a/../../b"},
 		{Source: "git", GitURL: "https://x/y", Domains: []string{"https://a.com`) || Host(`b.com"}},
+		{Source: "git", GitURL: "https://x/y", Domains: []string{"https://a.com/$(id)"}},
 		{Source: "git", GitURL: "https://x/y", PortMappings: []string{"80:80 -v /:/host"}},
+		{Source: "git", GitURL: "https://x/y", PortMappings: []string{"99999:80"}},
+		{Source: "git", GitURL: "https://x/y", Volumes: []string{"~/data:/data"}},
+		{Source: "git", GitURL: "https://x/y", Volumes: []string{"data:/data --privileged"}},
 		{Source: "git", GitURL: "https://x/y", MemoryLimit: "1g; reboot"},
+		{Source: "git", GitURL: "https://x/y", HealthPath: "/health'; id; '"},
+		{Source: "git", GitURL: "https://x/y", Rollout: "yolo"},
 		{Source: "image"},
+		{Source: "image", Image: "nginx --privileged"},
 	}
 	for i, c := range bad {
 		c.Normalize()
 		if c.Validate() == nil {
-			t.Errorf("case %d: expected validation error for %+v", i, c)
+			t.Errorf("bad case %d: expected validation error for %+v", i, c)
+		}
+	}
+}
+
+func TestStopFirst(t *testing.T) {
+	cases := []struct {
+		c    AppConfig
+		want bool
+	}{
+		{AppConfig{}, false},
+		{AppConfig{Volumes: []string{"data:/data"}}, true},
+		{AppConfig{Volumes: []string{"data:/data"}, Rollout: "rolling"}, false},
+		{AppConfig{Rollout: "stop-first"}, true},
+		{AppConfig{PortMappings: []string{"80:80"}, Rollout: "rolling"}, true}, // a host port can only be bound once
+	}
+	for i, c := range cases {
+		if got := c.c.StopFirst(); got != c.want {
+			t.Errorf("case %d: StopFirst() = %v, want %v", i, got, c.want)
+		}
+	}
+}
+
+func TestDatabaseValidate(t *testing.T) {
+	ok := DatabaseConfig{Engine: "postgresql", DBName: "app", User: "app", Password: "s3cret-pass word!"}
+	if err := ok.Validate(); err != nil || ok.Image != "postgres:17-alpine" || ok.BackupSchedule != "off" || ok.BackupRetention != 7 {
+		t.Fatalf("valid config: %v %+v", err, ok)
+	}
+	redis := DatabaseConfig{Engine: "redis", Password: "longenough"}
+	if err := redis.Validate(); err != nil {
+		t.Fatalf("redis needs no user or database name: %v", err)
+	}
+	bad := []DatabaseConfig{
+		{Engine: "oracle", Password: "longenough"},
+		{Engine: "postgresql", DBName: "app; drop", User: "app", Password: "longenough"},
+		{Engine: "postgresql", DBName: "app", User: "app", Password: "short"},
+		{Engine: "postgresql", DBName: "app", User: "app", Password: "two\nlines-long"},
+		{Engine: "mysql", DBName: "app", User: "app", Password: "longenough"},                              // no root password
+		{Engine: "mysql", DBName: "app", User: "root", Password: "longenough", RootPassword: "longenough"}, // root is reserved
+		{Engine: "postgresql", DBName: "app", User: "app", Password: "longenough", Image: "postgres -v /:/h"},
+		{Engine: "postgresql", DBName: "app", User: "app", Password: "longenough", BackupSchedule: "sometimes"},
+		// the MySQL image cannot set these (see Validate)
+		{Engine: "mysql", DBName: "app", User: "app", Password: "it's-long-enough", RootPassword: "longenough"},
+		{Engine: "mysql", DBName: "app", User: "app", Password: "longenough", RootPassword: `back\slash-pass`},
+	}
+	for i, c := range bad {
+		if c.Validate() == nil {
+			t.Errorf("case %d: expected an error for %+v", i, c)
+		}
+	}
+	// every other engine takes them: its image escapes the password or never puts it into a statement
+	for _, e := range Engines {
+		c := DatabaseConfig{Engine: e.ID, DBName: "app", User: "app", Password: `it's a "pass\word"`, RootPassword: "longenough"}
+		if err := c.Validate(); (err != nil) != (e.ID == "mysql") {
+			t.Errorf("%s with quotes and a backslash in the password: %v", e.ID, err)
 		}
 	}
 }
 
 func TestComposeEnvFile(t *testing.T) {
-	got := ComposeEnvFile(map[string]string{"A": "plain $x", "B": "it's", "C": "two\nlines"})
-	want := "A='plain $x'\nB=\"it's\"\nC=\"two\\nlines\"\n"
+	got := ComposeEnvFile(map[string]string{"A": "plain $x", "B": "it's $5", "C": "two\nlines", "D": `back\slash "q"`})
+	want := "A='plain $x'\nB=\"it's \\$5\"\nC=\"two\\nlines\"\nD='back\\slash \"q\"'\n"
 	if got != want {
-		t.Errorf("got %q want %q", got, want)
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
 
 func TestEnvFileMultiline(t *testing.T) {
-	content, multi := EnvFile(map[string]string{"A": "1", "KEY": "-----BEGIN\nx\n-----END"})
-	if content != "A=1\n" || multi["KEY"] == "" {
+	content, multi := EnvFile(map[string]string{"A": "1", "B": `"quoted" #x $y`, "KEY": "-----BEGIN\nx\n-----END"})
+	if content != "A=1\nB=\"quoted\" #x $y\n" || multi["KEY"] == "" || len(multi) != 1 {
 		t.Errorf("unexpected split: %q %v", content, multi)
 	}
 }
 
-func TestDatabaseRunQuotesSecrets(t *testing.T) {
-	cmd, err := DatabaseRun("u1", &DatabaseConfig{Engine: "redis", Password: "p'w"})
+// Multi-line values travel through files and the docker CLI's environment: run the generated command
+// with a stand-in for docker and check that the values arrive byte for byte.
+func TestRunSpecMultilineEnv(t *testing.T) {
+	dir := t.TempDir()
+	values := map[string]string{
+		"PEM":   "-----BEGIN KEY-----\nabc'def\"ghi $HOME `id`\n-----END KEY-----\n",
+		"NOTES": "first\n\nthird\n\n\n",
+	}
+	files := map[string]string{}
+	for k, v := range values {
+		f := filepath.Join(dir, k+" value.txt") // a path with a space
+		if err := os.WriteFile(f, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files[k] = f
+	}
+	cmd := RunSpec{Name: "gh-x", Image: "img", EnvFiles: files}.Command()
+	if strings.Contains(cmd, "BEGIN KEY") {
+		t.Fatalf("the value must not be part of the command line: %s", cmd)
+	}
+	out := filepath.Join(dir, "out")
+	script := `docker() { printf '%s|%s' "$PEM" "$NOTES" > ` + q(out) + `; printf '%s\n' "$*" > ` + q(out+".args") + `; }; ` + cmd
+	if b, err := exec.Command("/bin/bash", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	got, _ := os.ReadFile(out)
+	if string(got) != values["PEM"]+"|"+values["NOTES"] {
+		t.Errorf("values changed on the way: %q", got)
+	}
+	args, _ := os.ReadFile(out + ".args")
+	if !strings.Contains(string(args), "-e NOTES -e PEM") {
+		t.Errorf("variables are not passed on: %s", args)
+	}
+}
+
+func TestDatabaseCommandsKeepSecretsOffTheCommandLine(t *testing.T) {
+	for _, e := range Engines {
+		c := &DatabaseConfig{Engine: e.ID, DBName: "appdb", User: "appuser", Password: "PASSWORD-ONE", RootPassword: "PASSWORD-TWO"}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("%s: %v", e.ID, err)
+		}
+		run, err := DatabaseRun("u1", c, "/base/databases/u1/x.env", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := run + BackupCommand("u1", c, "/b/x.gz") + RestoreCommand("u1", c, "/b/x.gz") + RedisRestoreCommand("u1", c.Image, "/b/x.gz")
+		if strings.Contains(all, "PASSWORD-") {
+			t.Errorf("%s: a password leaked into a command: %s", e.ID, all)
+		}
+		for _, want := range []string{"--env-file '/base/databases/u1/x.env'", "--health-cmd", "--stop-timeout 60", "'gh-u1-data:" + e.DataPath + "'"} {
+			if !strings.Contains(run, want) {
+				t.Errorf("%s: %q missing in %s", e.ID, want, run)
+			}
+		}
+		env := DatabaseEnv(c, false)
+		joined := ""
+		for k, v := range env {
+			joined += k + "=" + v + " "
+		}
+		if !strings.Contains(joined, "PASSWORD-ONE") {
+			t.Errorf("%s: the password must reach the container through the env-file: %v", e.ID, env)
+		}
+	}
+	pg := &DatabaseConfig{Engine: "postgresql"}
+	if DatabaseEnv(pg, false)["PGDATA"] != PostgresDataDir || DatabaseEnv(pg, true)["PGDATA"] != "" {
+		t.Error("PGDATA must point into the volume, except for volumes initialised by the first release")
+	}
+}
+
+func TestDatabaseURLsEscape(t *testing.T) {
+	c := &DatabaseConfig{Engine: "postgresql", DBName: "app", User: "app", Password: "p@ss:w/rd#1", PublicPort: 5433}
+	in, pub := DatabaseURLs("u1", c, "db.example.com")
+	if in != "postgres://app:p%40ss%3Aw%2Frd%231@gh-u1:5432/app" || pub != "postgres://app:p%40ss%3Aw%2Frd%231@db.example.com:5433/app" {
+		t.Errorf("urls: %s | %s", in, pub)
+	}
+	r, _ := DatabaseURLs("u1", &DatabaseConfig{Engine: "redis", Password: "longenough"}, "")
+	if r != "redis://default:longenough@gh-u1:6379" {
+		t.Errorf("redis url: %s", r)
+	}
+	m, _ := DatabaseURLs("u1", &DatabaseConfig{Engine: "mongodb", DBName: "app", User: "root", Password: "longenough"}, "")
+	if m != "mongodb://root:longenough@gh-u1:27017/app?authSource=admin" {
+		t.Errorf("mongo url: %s", m)
+	}
+}
+
+const resolvedCompose = `{"name":"gh-u1","services":{
+ "web":{"image":"nginx","networks":{"default":null}},
+ "worker":{"image":"busybox","networks":{"backend":null,"default":null},"logging":{"driver":"syslog"}},
+ "job":{"image":"busybox","network_mode":"none"}}}`
+
+func TestComposeOverride(t *testing.T) {
+	m, err := ParseComposeModel(resolvedCompose)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cmd, `--requirepass 'p'\''w'`) {
-		t.Errorf("password not shell-quoted: %s", cmd)
+	labels := TraefikLabels("u1", []string{"https://a.example.com"}, 8080)
+	got, err := ComposeOverride(m, OverrideSpec{
+		UUID: "u1", Main: "web", LogRotation: true, Labels: labels,
+		Env: map[string]string{"SECRET": "pa$$word \"q\"\nline2", "A": "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"  \"web\":\n    labels:\n      \"host.get.managed\": \"true\"\n      \"host.get.resource\": \"u1\"\n      \"traefik.enable\": \"true\"",
+		"\"traefik.http.routers." + routingName(t, labels) + "-0.rule\": \"Host(`a.example.com`)\"",
+		"\"traefik.http.services." + routingName(t, labels) + ".loadbalancer.server.url\": \"http://gh-u1-live:8080\"",
+		"    environment:\n      \"A\": \"1\"\n      \"SECRET\": \"pa$$$$word \\\"q\\\"\\nline2\"\n",
+		"  \"job\":\n    labels:\n      \"host.get.managed\": \"true\"\n      \"host.get.resource\": \"u1\"\n    logging:",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	// On a network that a compose file lists, a service answers to its own name ("web", "db"). The
+	// networks all projects share are therefore joined by AttachMain, never through the file.
+	if strings.Contains(got, "networks") || strings.Contains(got, "external") {
+		t.Errorf("the override must not touch networks:\n%s", got)
+	}
+	worker := got[strings.Index(got, `"worker"`):]
+	worker = worker[:strings.Index(worker, `  "`)]
+	if strings.Contains(worker, "logging") || strings.Contains(worker, "traefik") || strings.Contains(worker, "networks") {
+		t.Errorf("worker must keep its own logging and get no routing:\n%s", worker)
+	}
+	if _, err := ComposeOverride(m, OverrideSpec{UUID: "u1", Main: "nope"}); err == nil || !strings.Contains(err.Error(), "job, web, worker") {
+		t.Errorf("an unknown main service must be reported with the available ones: %v", err)
+	}
+	// a service on the host network cannot join the networks of GET.host
+	hostNet, _ := ComposeOverride(m, OverrideSpec{UUID: "u1", Main: "job", Labels: []string{"traefik.enable=true"}})
+	if strings.Contains(hostNet, "traefik") || m.RoutableMain("job") || !m.RoutableMain("web") || m.RoutableMain("nope") {
+		t.Errorf("network_mode services get no routes:\n%s", hostNet)
+	}
+	if _, err := ParseComposeModel(`{"services":{}}`); err == nil {
+		t.Error("a compose file without services must be rejected")
+	}
+}
+
+func TestComposeFilesCommand(t *testing.T) {
+	c := ComposeFiles{Project: "gh-u1", Dir: "/base/apps/u1/repo/sub dir", File: "compose.yml",
+		EnvFiles: []string{"/base/apps/u1/repo/sub dir/.env", "/base/apps/u1/compose.env"}, Override: "/base/apps/u1/compose.override.yml"}
+	want := `docker compose --project-name 'gh-u1' --project-directory '/base/apps/u1/repo/sub dir' --env-file '/base/apps/u1/repo/sub dir/.env' --env-file '/base/apps/u1/compose.env' -f '/base/apps/u1/repo/sub dir/compose.yml' -f '/base/apps/u1/compose.override.yml' up -d`
+	if got := c.Command("up -d"); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestLifecycleCommandsUseLabels(t *testing.T) {
+	for _, cmd := range append(RemoveCommands("u1", true), ActionCommand("u1", "start"), ActionCommand("u1", "stop"), ActionCommand("u1", "restart"), LogsCommand("u1", 50, true), LogsCommand("u1", 50, false)) {
+		if strings.Contains(cmd, "docker compose") {
+			t.Errorf("lifecycle commands must not depend on compose files or the working directory: %s", cmd)
+		}
+	}
+	if ActionCommand("u1", "explode") != "" {
+		t.Error("unknown actions yield no command")
+	}
+	if !strings.Contains(ActionCommand("u1", "start"), NotDeployed) {
+		t.Error("starting something that was never deployed must be detectable")
+	}
+	withVolumes := strings.Join(RemoveCommands("u1", true), "\n")
+	without := strings.Join(RemoveCommands("u1", false), "\n")
+	if !strings.Contains(withVolumes, "docker volume rm") || strings.Contains(without, "docker volume rm") {
+		t.Error("volumes are only removed on request")
+	}
+}
+
+func TestStartProxy(t *testing.T) {
+	cmd := StartProxy(ProxyOptions{DynamicDir: "/base/proxy/dynamic"})
+	if strings.Contains(cmd, "acme.email") {
+		t.Error("no ACME email flag without an address")
+	}
+	for _, want := range []string{
+		"-p 80:80 -p 443:443", "--ping.entrypoint=ping", "--health-cmd", "--global.sendanonymoususage=false",
+		// names without a dot are asked of Docker only, never of the network's DNS servers
+		"--network gethost --dns-search . --dns-opt ndots:1 ",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("%q missing in %s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "http3") {
+		t.Error("no HTTP/3 flags")
+	}
+	withMail := StartProxy(ProxyOptions{DynamicDir: "/d", ACMEEmail: "me@example.org", HTTPPort: 8080, HTTPSPort: 8443})
+	if !strings.Contains(withMail, "acme.email='me@example.org'") || !strings.Contains(withMail, "-p 8080:80 -p 8443:443") {
+		t.Errorf("options not applied: %s", withMail)
+	}
+	// the proxy is on both networks before it handles its first request
+	calls, out, err := fakeDocker(t, `case "$*" in "network inspect"*|"inspect gethost-proxy") return 1;; esac`, cmd)
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var verbs []string
+	for _, c := range calls {
+		f := strings.Fields(c)
+		verbs = append(verbs, strings.Join(f[:min(2, len(f))], " "))
+	}
+	want := "rm -f|network inspect|network create|network inspect|network create|inspect gethost-proxy|create --name|network connect|start gethost-proxy"
+	if got := strings.Join(verbs, "|"); got != want {
+		t.Errorf("steps:\n got %s\nwant %s", got, want)
+	}
+	if !strings.Contains(strings.Join(calls, "\n"), "network connect gethost-ingress gethost-proxy") {
+		t.Errorf("calls: %v", calls)
+	}
+}
+
+// fakeDocker runs a generated command in bash with docker replaced by a shell function. The function
+// records its arguments and then runs answer, which sees them as "$*".
+func fakeDocker(t *testing.T, answer, cmd string) (calls []string, output string, err error) {
+	t.Helper()
+	log := filepath.Join(t.TempDir(), "calls")
+	script := `docker() { printf '%s\n' "$*" >> ` + q(log) + `; ` + answer + `; }; ` + cmd
+	out, err := exec.Command("/bin/bash", "-c", script).CombinedOutput()
+	b, _ := os.ReadFile(log)
+	if s := strings.TrimSpace(string(b)); s != "" {
+		calls = strings.Split(s, "\n")
+	}
+	return calls, string(out), err
+}
+
+func called(calls []string, want string) bool {
+	for _, c := range calls {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEnsureNetworks(t *testing.T) {
+	cmd := EnsureNetworks()
+	// everything in place, no proxy on this server
+	calls, out, err := fakeDocker(t, `case "$*" in "inspect gethost-proxy") return 1;; esac`, cmd)
+	if err != nil || len(calls) != 3 || !called(calls, "network inspect gethost") || !called(calls, "network inspect gethost-ingress") {
+		t.Errorf("nothing to do: %v %q %v", calls, out, err)
+	}
+	// a fresh server
+	calls, out, err = fakeDocker(t, `case "$*" in "network inspect"*|"inspect gethost-proxy") return 1;; esac`, cmd)
+	if err != nil || !called(calls, "network create gethost") || !called(calls, "network create gethost-ingress") {
+		t.Errorf("fresh server: %v %q %v", calls, out, err)
+	}
+	// a proxy started by an earlier version is not on the ingress network yet
+	calls, out, err = fakeDocker(t, `case "$*" in "inspect -f"*) echo;; esac`, cmd)
+	if err != nil || !called(calls, "network connect gethost-ingress gethost-proxy") {
+		t.Errorf("proxy to connect: %v %q %v", calls, out, err)
+	}
+	calls, out, err = fakeDocker(t, `case "$*" in "inspect -f"*) echo yes;; esac`, cmd)
+	if err != nil || strings.Contains(strings.Join(calls, "\n"), "network connect") {
+		t.Errorf("proxy already connected: %v %q %v", calls, out, err)
+	}
+	// another deployment created the network a moment earlier
+	flag := filepath.Join(t.TempDir(), "exists")
+	race := `case "$*" in "network inspect gethost") [ -e ` + q(flag) + ` ];; "network create gethost") touch ` + q(flag) + `; echo "network with name gethost already exists" >&2; return 1;; "inspect gethost-proxy") return 1;; esac`
+	if calls, out, err = fakeDocker(t, race, cmd); err != nil || strings.Contains(out, "already exists") {
+		t.Errorf("lost race: %v %q %v", calls, out, err)
+	}
+	// Docker cannot create the network: its own explanation reaches the caller
+	broken := `case "$*" in "network inspect"*) return 1;; "network create"*) echo "Error response from daemon: all predefined address pools have been fully subnetted" >&2; return 1;; esac`
+	if _, out, err = fakeDocker(t, broken, cmd); err == nil || !strings.Contains(out, "address pools") {
+		t.Errorf("create failure must be reported: %q %v", out, err)
+	}
+}
+
+func TestGoLive(t *testing.T) {
+	cmd := GoLive("u1", "gh-u1-abc")
+	calls, out, err := fakeDocker(t, `:`, cmd)
+	if err != nil || !called(calls, "network connect --alias gh-u1-live gethost-ingress gh-u1-abc") {
+		t.Errorf("%v %q %v", calls, out, err)
+	}
+	calls, _, err = fakeDocker(t, `case "$*" in "inspect -f"*) echo yes;; esac`, cmd)
+	if err != nil || len(calls) != 1 {
+		t.Errorf("a container that is live already is left alone: %v %v", calls, err)
+	}
+	if _, _, err = fakeDocker(t, `case "$*" in "network connect"*) return 1;; esac`, cmd); err == nil {
+		t.Error("a failed connect must fail the command")
+	}
+}
+
+func TestAttachMain(t *testing.T) {
+	cmd := AttachMain("u1", "web")
+	// two containers of the main service; the first is on the shared network already
+	answer := `case "$*" in "ps -aq"*) echo c1; echo c2;; "inspect -f"*'"gethost"'*' c1') echo yes;; esac`
+	calls, out, err := fakeDocker(t, answer, cmd)
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !called(calls, "ps -aq --filter label=com.docker.compose.project=gh-u1 --filter label=com.docker.compose.service=web --filter label=com.docker.compose.oneoff=False") {
+		t.Errorf("containers are found by their compose labels: %v", calls)
+	}
+	for _, want := range []string{
+		"network connect --alias gh-u1-live gethost-ingress c1",
+		"network connect --alias gh-u1 gethost c2",
+		"network connect --alias gh-u1-live gethost-ingress c2",
+	} {
+		if !called(calls, want) {
+			t.Errorf("missing %q in %v", want, calls)
+		}
+	}
+	if called(calls, "network connect --alias gh-u1 gethost c1") {
+		t.Errorf("a network the container is on must not be joined again: %v", calls)
+	}
+	if _, _, err := fakeDocker(t, `case "$*" in "ps -aq"*) echo c1;; "network connect"*) return 1;; esac`, cmd); err == nil {
+		t.Error("a failed connect must fail the command")
+	}
+	if calls, _, err := fakeDocker(t, `:`, cmd); err != nil || len(calls) != 1 {
+		t.Errorf("no containers, nothing to do: %v %v", calls, err)
+	}
+}
+
+func TestRunSpecLive(t *testing.T) {
+	plain := RunSpec{Name: "gh-x-1", Alias: "gh-x", Image: "img"}.Command()
+	if !strings.HasPrefix(plain, "docker run -d --name 'gh-x-1' --network gethost ") || strings.Contains(plain, IngressNetwork) {
+		t.Errorf("a container that has to prove itself first starts off the ingress network: %s", plain)
+	}
+	dir := t.TempDir()
+	value := filepath.Join(dir, "value")
+	if err := os.WriteFile(value, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := RunSpec{Name: "gh-x-1", Alias: "gh-x", Image: "img", Live: "gh-x-live", EnvFiles: map[string]string{"PEM": value}}.Command()
+	seen := filepath.Join(dir, "seen")
+	calls, out, err := fakeDocker(t, `printf '%s=%s|' "$1" "$PEM" >> `+q(seen)+`; [ "$1" != create ] || echo 0123456789abcdef`, live)
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(calls) != 3 || !strings.HasPrefix(calls[0], "create --name gh-x-1 --network gethost ") ||
+		calls[1] != "network connect --alias gh-x-live gethost-ingress gh-x-1" || calls[2] != "start gh-x-1" {
+		t.Errorf("created, connected, then started: %v", calls)
+	}
+	// the multi-line value reaches the docker call that creates the container, and only that one
+	if got, _ := os.ReadFile(seen); string(got) != "create=line1\nline2\n|network=|start=|" {
+		t.Errorf("environment of the calls: %q", got)
+	}
+	if strings.Contains(out, "0123456789abcdef") {
+		t.Errorf("the id printed by docker create is noise in the log: %q", out)
+	}
+	// a container that cannot be connected must not be started
+	calls, _, err = fakeDocker(t, `case "$*" in "network connect"*) return 1;; esac`, live)
+	if err == nil || len(calls) != 2 {
+		t.Errorf("stops at the failed step: %v %v", calls, err)
+	}
+}
+
+func TestInstanceRoute(t *testing.T) {
+	if r := InstanceRoute("", 8000, "s3cret"); !strings.HasPrefix(r, "#") {
+		t.Errorf("no domain, no route: %s", r)
+	}
+	r := InstanceRoute("paas.example.com", 8000, "s3cret")
+	for _, want := range []string{"Host(`paas.example.com`)", "certResolver: letsencrypt", "host.docker.internal:8000",
+		"X-Gethost-Proxy: \"s3cret\"", "middlewares: [gethost-proxy]", "middlewares: [gethost-redirect]"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("https route misses %q:\n%s", want, r)
+		}
+	}
+	// the redirect router must not announce itself as the proxy: only the router that serves requests does
+	if strings.Count(r, "middlewares: [gethost-proxy]") != 1 {
+		t.Errorf("https route: %s", r)
+	}
+	if strings.Contains(r, "port:") {
+		t.Errorf("a domain without a port redirects to the standard one:\n%s", r)
+	}
+	if r := InstanceRoute("https://paas.example.com:8443", 8000, "s3cret"); !strings.Contains(r, "        scheme: https\n        permanent: true\n        port: \"8443\"\n") || !strings.Contains(r, "Host(`paas.example.com`)") {
+		t.Errorf("a domain that names its port keeps it in the redirect:\n%s", r)
+	}
+	r = InstanceRoute("http://gethost.local", 8000, "s3cret")
+	if strings.Contains(r, "tls") || !strings.Contains(r, "Host(`gethost.local`)") || !strings.Contains(r, "middlewares: [gethost-proxy]") {
+		t.Errorf("http route: %s", r)
+	}
+	r = InstanceRoute("http://gethost.local", 8000, "")
+	if strings.Contains(r, "gethost-proxy") || !strings.Contains(r, "service: gethost") {
+		t.Errorf("route without secret: %s", r)
+	}
+}
+
+func TestMaskAndRestoreGitURL(t *testing.T) {
+	cases := map[string]string{
+		"https://github.com/a/b.git":                 "https://github.com/a/b.git",
+		"git@github.com:a/b.git":                     "git@github.com:a/b.git",
+		"ssh://git@host:2222/a/b.git":                "ssh://git@host:2222/a/b.git",
+		"https://user:tok3n@github.com/a/b.git":      "https://user:********@github.com/a/b.git",
+		"https://ghp_abcdef@github.com/a/b.git":      "https://********@github.com/a/b.git",
+		"http://oauth2:p%40ss@gitlab.local/a/b.git":  "http://oauth2:********@gitlab.local/a/b.git",
+		"https://github.com/a/b.git?x=user:pw@host":  "https://github.com/a/b.git?x=user:pw@host",
+		"https://user:pw@github.com/a/b@v2/repo.git": "https://user:********@github.com/a/b@v2/repo.git",
+	}
+	for in, want := range cases {
+		if got := MaskGitURL(in); got != want {
+			t.Errorf("MaskGitURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	stored := "https://user:tok3n@github.com/a/b.git"
+	restore := map[string]string{
+		"https://user:********@github.com/a/b.git":     stored,                                      // untouched
+		"https://user:********@GitHub.com/a/other.git": "https://user:tok3n@GitHub.com/a/other.git", // another repository on the same host
+		"https://other:********@github.com/a/b.git":    "https://other:tok3n@github.com/a/b.git",
+		"https://user:newtoken@github.com/a/b.git":     "https://user:newtoken@github.com/a/b.git", // replaced
+		"https://github.com/a/b.git":                   "https://github.com/a/b.git",               // removed
+		"git@github.com:a/b.git":                       "git@github.com:a/b.git",
+	}
+	for in, want := range restore {
+		got, err := RestoreGitURL(in, stored)
+		if err != nil || got != want {
+			t.Errorf("RestoreGitURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{
+		"https://user:********@evil.example.com/a/b.git", // the token must not go to another host
+		"http://user:********@github.com/a/b.git",        // nor over plain http
+		"https://********@github.com/a/b.git",            // shape changed
+	} {
+		if got, err := RestoreGitURL(in, stored); err == nil {
+			t.Errorf("RestoreGitURL(%q) = %q, want an error", in, got)
+		}
+	}
+	if got, err := RestoreGitURL("https://********@github.com/a/b.git", "https://ghp_abc@github.com/x/y.git"); err != nil || got != "https://ghp_abc@github.com/a/b.git" {
+		t.Errorf("token-only form: %q %v", got, err)
+	}
+	if _, err := RestoreGitURL("https://********@github.com/a/b.git", "https://github.com/a/b.git"); err == nil {
+		t.Error("nothing stored to restore from")
+	}
+}
+
+func TestImageRepositoryAndPinnedImage(t *testing.T) {
+	for ref, want := range map[string]string{
+		"nginx":                              "nginx",
+		"nginx:1.27":                         "nginx",
+		"docker.io/library/nginx:1.27":       "nginx",
+		"index.docker.io/library/nginx":      "nginx",
+		"library/nginx":                      "nginx",
+		"docker.io/grafana/grafana:11":       "grafana/grafana",
+		"ghcr.io/acme/app:1.2":               "ghcr.io/acme/app",
+		"ghcr.io/acme/app@sha256:0123":       "ghcr.io/acme/app",
+		"ghcr.io/acme/app:1.2@sha256:0123":   "ghcr.io/acme/app",
+		"localhost:5000/tool":                "localhost:5000/tool",
+		"localhost:5000/tool:dev":            "localhost:5000/tool",
+		"registry.example.com/library/nginx": "registry.example.com/library/nginx",
+	} {
+		if got := ImageRepository(ref); got != want {
+			t.Errorf("ImageRepository(%q) = %q, want %q", ref, got, want)
+		}
+	}
+	digests := []string{
+		"mirror.gcr.io/library/nginx@sha256:aaaa",
+		"nginx@sha256:bbbb",
+		"ghcr.io/acme/app@sha256:cccc",
+	}
+	for ref, want := range map[string]string{
+		"nginx:alpine":                 "nginx@sha256:bbbb",
+		"docker.io/library/nginx:1.27": "nginx@sha256:bbbb",
+		"ghcr.io/acme/app:latest":      "ghcr.io/acme/app@sha256:cccc",
+		"ghcr.io/acme/other:latest":    "", // an image that was only built or loaded here has no digest of its own
+		"redis:7":                      "",
+	} {
+		if got := PinnedImage(ref, digests); got != want {
+			t.Errorf("PinnedImage(%q) = %q, want %q", ref, got, want)
+		}
+	}
+	if got := PinnedImage("nginx", []string{"nginx:latest", "<none>@<none>"}); got != "" {
+		t.Errorf("something that is not a digest reference was returned: %q", got)
+	}
+}
+
+func TestDatabaseURLsWithIPv6Host(t *testing.T) {
+	c := &DatabaseConfig{Engine: "postgresql", DBName: "app", User: "app", Password: "longenough", PublicPort: 5433}
+	for host, want := range map[string]string{
+		"2001:db8::7":   "@[2001:db8::7]:5433/",
+		"[2001:db8::7]": "@[2001:db8::7]:5433/",
+		"192.168.1.20":  "@192.168.1.20:5433/",
+		"mini.local":    "@mini.local:5433/",
+	} {
+		if _, pub := DatabaseURLs("u1", c, host); !strings.Contains(pub, want) {
+			t.Errorf("host %s: %q lacks %q", host, pub, want)
+		}
+	}
+}
+
+// Dumps hold everything a database does: they and the directory around them are for the owner only.
+func TestBackupFilesArePrivate(t *testing.T) {
+	if got := PrivateDir("/srv/get host"); got != "mkdir -p '/srv/get host' && chmod 700 '/srv/get host'" {
+		t.Errorf("PrivateDir: %s", got)
+	}
+	for _, e := range Engines {
+		cmd := BackupCommand("u1", &DatabaseConfig{Engine: e.ID}, "/base/backups/u1/x.gz")
+		umask, dir, dump := strings.Index(cmd, "umask 077"), strings.Index(cmd, "chmod 700 '/base/backups/u1'"), strings.Index(cmd, "docker exec")
+		if umask < 0 || dir < 0 || dump < 0 || umask > dump || dir > dump {
+			t.Errorf("%s: the dump is written before its file and directory are private: %s", e.ID, cmd)
+		}
 	}
 }
