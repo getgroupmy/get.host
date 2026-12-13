@@ -1,0 +1,13 @@
+# Run GET.host in Docker on a Linux server:  docker compose up -d
+services:
+  gethost:
+    build: .
+    container_name: gethost
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/gethost:/var/lib/gethost
+    extra_hosts:
+      - host.docker.internal:host-gateway

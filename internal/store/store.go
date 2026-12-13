@@ -1,0 +1,192 @@
+// Package store persists GET.host state in a single SQLite database.
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct{ DB *sql.DB }
+
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{DB: db}
+	if err := s.migrate(); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return s, nil
+}
+
+var migrations = []string{
+	`CREATE TABLE users (
+		id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+		is_admin INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, created_at TIMESTAMP NOT NULL, last_used_at TIMESTAMP)`,
+	`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+	`CREATE TABLE keys (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+		private_key TEXT NOT NULL, public_key TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE servers (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+		host TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 22, user TEXT NOT NULL DEFAULT 'root',
+		key_id INTEGER REFERENCES keys(id) ON DELETE SET NULL, is_local INTEGER NOT NULL DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'unknown', proxy_status TEXT NOT NULL DEFAULT 'stopped',
+		docker_version TEXT NOT NULL DEFAULT '', last_checked_at TIMESTAMP, created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE projects (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '', created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE environments (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL,
+		project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL,
+		created_at TIMESTAMP NOT NULL, UNIQUE(project_id, name))`,
+	`CREATE TABLE resources (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL,
+		environment_id INTEGER NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+		server_id INTEGER NOT NULL REFERENCES servers(id), kind TEXT NOT NULL, name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '', config TEXT NOT NULL DEFAULT '{}',
+		status TEXT NOT NULL DEFAULT 'stopped', created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE env_vars (id INTEGER PRIMARY KEY, resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+		key TEXT NOT NULL, value TEXT NOT NULL, is_build INTEGER NOT NULL DEFAULT 0, is_secret INTEGER NOT NULL DEFAULT 1,
+		UNIQUE(resource_id, key))`,
+	`CREATE TABLE deployments (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL,
+		resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+		status TEXT NOT NULL, trigger TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', commit_message TEXT NOT NULL DEFAULT '',
+		image TEXT NOT NULL DEFAULT '', logs TEXT NOT NULL DEFAULT '', rollback_of TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL, started_at TIMESTAMP, finished_at TIMESTAMP)`,
+	`CREATE INDEX deployments_resource ON deployments(resource_id, id DESC)`,
+	`CREATE TABLE backups (id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL,
+		resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+		filename TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE audit_log (id INTEGER PRIMARY KEY, user_email TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
+}
+
+func (s *Store) migrate() error {
+	if _, err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	var v int
+	if err := s.DB.QueryRow(`SELECT COALESCE(MAX(v),0) FROM schema_version`).Scan(&v); err != nil {
+		return err
+	}
+	for i := v; i < len(migrations); i++ {
+		tx, err := s.DB.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_version (v) VALUES (?)`, i+1); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NewUUID returns a short, URL-safe, lowercase random identifier (also used in container names).
+func NewUUID() string {
+	b := make([]byte, 10)
+	rand.Read(b)
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	out := make([]byte, len(b)*2)
+	for i := range out {
+		var r [1]byte
+		rand.Read(r[:])
+		out[i] = alphabet[int(r[0])%len(alphabet)]
+	}
+	return string(out[:16])
+}
+
+func RandomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func now() time.Time { return time.Now().UTC() }
+
+// ---------- Settings ----------
+
+func (s *Store) Setting(key, def string) string {
+	var v string
+	if err := s.DB.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v); err != nil {
+		return def
+	}
+	return v
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.DB.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) Settings() map[string]string {
+	out := map[string]string{}
+	rows, err := s.DB.Query(`SELECT key, value FROM settings`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		rows.Scan(&k, &v)
+		out[k] = v
+	}
+	return out
+}
+
+// ---------- Audit ----------
+
+func (s *Store) Audit(email, action, target string) {
+	s.DB.Exec(`INSERT INTO audit_log(user_email, action, target, created_at) VALUES(?,?,?,?)`, email, action, target, now())
+}
+
+type AuditEntry struct {
+	UserEmail string    `json:"user_email"`
+	Action    string    `json:"action"`
+	Target    string    `json:"target"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (s *Store) AuditLog(limit int) ([]AuditEntry, error) {
+	rows, err := s.DB.Query(`SELECT user_email, action, target, created_at FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AuditEntry{}
+	for rows.Next() {
+		var a AuditEntry
+		if err := rows.Scan(&a.UserEmail, &a.Action, &a.Target, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func jsonString(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func isUnique(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE")
+}
