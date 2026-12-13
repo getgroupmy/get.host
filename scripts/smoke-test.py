@@ -334,7 +334,7 @@ class Run:
         first, status, log = self.deploy(app["uuid"])
         if status != "success" and "dubious ownership" in log:
             note("skipped: GET.host runs as another user than this script, and git lets a user read only "
-                 "repositories of its own (on Linux, run the script with sudo -E)")
+                 "repositories of its own (on Linux, run the script as root: see the README)")
             return
         if not check("it is cloned, built and deployed (Dockerfile reached through a link inside the repository)", status == "success", tail(log, 40)):
             return

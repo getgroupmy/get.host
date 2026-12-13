@@ -165,8 +165,14 @@ GETHOST_EMAIL=you@example.com GETHOST_PASSWORD='your password' python3 scripts/s
 ```
 
 An API token works as well (`GETHOST_TOKEN=gh_…`), and `--url` names a dashboard that is not at
-`http://127.0.0.1:8000`. On Linux run it with `sudo -E`: git lets a user read only repositories of its own,
-and GET.host runs as root there. The CI runs this script after every change.
+`http://127.0.0.1:8000`. On Linux GET.host runs as root, and git lets a user read only repositories of its
+own, so run the script as root there:
+
+```bash
+sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py
+```
+
+The CI runs this script after every change.
 
 ## Adding a remote server
 

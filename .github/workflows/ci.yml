@@ -61,7 +61,7 @@ jobs:
           GETHOST_EMAIL: ci@example.com
           GETHOST_PASSWORD: only-for-this-runner
         # as root, like the service: git lets a user read only repositories of its own
-        run: sudo -E python3 scripts/smoke-test.py --setup
+        run: sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup
       - name: Update (the installer keeps the port) and stop
         run: |
           sudo env "PATH=$PATH" ./scripts/install-linux.sh
