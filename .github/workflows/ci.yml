@@ -18,8 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple silicon with the tools of a Mac (bash 3.2, BSD sed and sort): the tests
-        # run the shell commands GET.host generates, so this is where a GNU-only one would show.
+        # macos-latest is Apple silicon with the tools of a Mac (bash 3.2, BSD sed, sort and readlink):
+        # the tests run the shell commands GET.host generates, so this is where a GNU-only one shows.
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -34,7 +34,76 @@ jobs:
         run: go vet ./...
       - name: Tests
         run: go test -race -count=1 ./...
-      - name: Scripts parse with the system's own bash
-        run: for f in scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
+      - name: Scripts parse with the system's own bash and python
+        run: |
+          for f in scripts/*.sh .github/scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' scripts/smoke-test.py
       - name: Dashboard script parses
         run: node --check web/app.js
+      # No Docker runs on these Macs, so this is the Mac without it: the installer, launchd, the dashboard.
+      - name: Installer on a Mac (launchd agent, update, restart after a crash, uninstall)
+        if: runner.os == 'macOS'
+        run: /bin/bash .github/scripts/macos-installer.sh
+
+  linux:
+    name: installer and end to end (Linux, systemd, Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install as a systemd service
+        run: sudo env "PATH=$PATH" ./scripts/install-linux.sh
+      - name: End-to-end check
+        env:
+          GETHOST_EMAIL: ci@example.com
+          GETHOST_PASSWORD: only-for-this-runner
+        # as root, like the service: git lets a user read only repositories of its own
+        run: sudo -E python3 scripts/smoke-test.py --setup
+      - name: Update (the installer keeps the port) and stop
+        run: |
+          sudo env "PATH=$PATH" ./scripts/install-linux.sh
+          curl -fsS -o /dev/null http://127.0.0.1:8000/healthz
+          sudo systemctl stop gethost
+          ! curl -fsS -m 3 -o /dev/null http://127.0.0.1:8000/healthz
+      - name: What GET.host logged
+        if: always()
+        run: sudo journalctl -u gethost --no-pager -n 200 || true
+
+  mac-docker:
+    # The Macs with Apple silicon of the CI cannot run a Docker machine; the Intel ones can. Same macOS,
+    # same tools, same Colima as on a Mac mini.
+    name: installer and end to end (Mac, launchd, Colima)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Docker, the way the installer describes it for Colima
+        timeout-minutes: 25
+        run: |
+          sw_vers
+          echo "virtual machines possible here: $(sysctl -n kern.hv_support)"
+          brew install colima docker docker-compose docker-buildx
+          mkdir -p ~/.docker/cli-plugins
+          ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose
+          ln -sfn "$(brew --prefix)/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
+          colima start --cpu 3 --memory 6
+          docker info
+      - name: Install as a launchd agent
+        run: ./scripts/install-macos.sh
+      - name: End-to-end check
+        env:
+          GETHOST_EMAIL: ci@example.com
+          GETHOST_PASSWORD: only-for-this-runner
+        run: python3 scripts/smoke-test.py --setup
+      - name: What GET.host logged
+        if: always()
+        run: |
+          tail -n 200 ~/.gethost/logs/gethost.log || true
+          docker ps -a || true
+          colima status || true

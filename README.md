@@ -150,6 +150,24 @@ in again; reload a dashboard page that was open during the upgrade if it keeps a
 GET.host does not change a proxy that is running. When a version starts the proxy differently, restart it
 once from the server's page (**Start proxy**); apps on that server are unreachable for a few seconds.
 
+## Checking an installation
+
+`scripts/smoke-test.py` tries a running GET.host end to end, on the machine it runs on. It starts the proxy,
+deploys an application from an image (and redeploys it while requests keep coming), builds one from a git
+repository it makes itself (with a rollback, and a link that leads out of the repository, which has to be
+refused), backs up and restores a PostgreSQL database and deploys a compose service. It checks that each
+answers at its address and removes everything again; all of it lives in a project of its own,
+`gethost-smoke-test`. It needs Python 3.9 or newer (the Xcode command line tools bring one along) and takes
+a few minutes, most of them for pulling images.
+
+```bash
+GETHOST_EMAIL=you@example.com GETHOST_PASSWORD='your password' python3 scripts/smoke-test.py
+```
+
+An API token works as well (`GETHOST_TOKEN=gh_…`), and `--url` names a dashboard that is not at
+`http://127.0.0.1:8000`. On Linux run it with `sudo -E`: git lets a user read only repositories of its own,
+and GET.host runs as root there. The CI runs this script after every change.
+
 ## Adding a remote server
 
 1. Go to **Keys → Add key**, leave the private key empty to generate an ed25519 key, then copy the public
