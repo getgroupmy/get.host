@@ -429,6 +429,53 @@ func TestComposeOverride(t *testing.T) {
 	}
 }
 
+// What compose resolves a file to, as far as restarts go (taken from docker compose 5.7): a service
+// says nothing ("web", "worker", "migrate", "seed"), names a policy, "no" included, or has one in
+// its deploy section. "migrate" is waited for to complete, "db" only to have started.
+const resolvedRestarts = `{"services":{
+	"web":{"image":"example/web:1","depends_on":{"db":{"condition":"service_started","required":true},"migrate":{"condition":"service_completed_successfully","required":true}}},
+	"worker":{"image":"example/web:1","deploy":{"resources":{},"placement":{}}},
+	"seed":{"image":"example/web:1","depends_on":["db"]},
+	"migrate":{"image":"example/web:1"},
+	"db":{"image":"postgres:17","restart":"on-failure:3"},
+	"cron":{"image":"example/web:1","restart":"no"},
+	"cache":{"image":"redis:8","deploy":{"resources":{},"restart_policy":{"condition":"on-failure"},"placement":{}}}}}`
+
+// A service for which the compose file names no restart policy stays down when Docker restarts, as
+// it does with the machine. Those are found — but not the ones that are meant to end, and none for
+// which the file says anything.
+func TestComposeServicesWithoutRestartPolicy(t *testing.T) {
+	m, err := ParseComposeModel(resolvedRestarts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(m.WithoutRestartPolicy(), " "); got != "seed web worker" {
+		t.Errorf("without a restart policy: %q, want seed, web and worker", got)
+	}
+	if deps := m.Services["seed"].DependsOn; deps["db"] != "service_started" || len(deps) != 1 {
+		t.Errorf("the short form of depends_on: %v", deps)
+	}
+	all, _ := ParseComposeModel(`{"services":{"a":{"restart":"always"},"b":{"restart":"unless-stopped","depends_on":null}}}`)
+	if got := all.WithoutRestartPolicy(); len(got) != 0 {
+		t.Errorf("every service names a policy: %v", got)
+	}
+
+	cmd := StartWithDocker("u1", []string{"web", "worker"})
+	for _, want := range []string{
+		"for s in 'web' 'worker'; do ",
+		`ids=$(docker ps -q --filter 'label=com.docker.compose.project=gh-u1' --filter "label=com.docker.compose.service=$s" --filter label=com.docker.compose.oneoff=False); `,
+		`[ -n "$ids" ] || continue; docker update --restart unless-stopped $ids >/dev/null || exit 1; echo "$s"; done`,
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("missing %q in\n%s", want, cmd)
+		}
+	}
+	// only what runs is given the policy: a job that has ended must not be started again
+	if strings.Contains(cmd, "ps -aq") || strings.Contains(cmd, "ps -a ") {
+		t.Errorf("containers that have ended are asked for as well: %s", cmd)
+	}
+}
+
 func TestComposeFilesCommand(t *testing.T) {
 	c := ComposeFiles{Project: "gh-u1", Dir: "/base/apps/u1/repo/sub dir", File: "compose.yml",
 		EnvFiles: []string{"/base/apps/u1/repo/sub dir/.env", "/base/apps/u1/compose.env"}, Override: "/base/apps/u1/compose.override.yml"}

@@ -1429,6 +1429,7 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		keepPrevious()
 		return err
 	}
+	r.startWithDocker(ctx, model)
 	if previous != "" {
 		// The services are up and answer for the domains: the single container has been replaced.
 		// As in rollout, this is finished even if the deployment is cancelled right now.
@@ -1441,6 +1442,31 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		r.log.Logf("Live at %s", d)
 	}
 	return nil
+}
+
+// startWithDocker sees to it that the services of a compose project come back when Docker does, as
+// after a restart of the machine. Every other container GET.host starts has a restart policy for
+// that; compose leaves a service down for which its file names none. The policy goes to what still
+// runs now that the project is up: a container that has ended by now is a job, and so is a service
+// that another one waits for to complete. Where the compose file says anything about restarts,
+// "no" included, it is left at that.
+func (r *run) startWithDocker(ctx context.Context, model *docker.ComposeModel) {
+	names := model.WithoutRestartPolicy()
+	if len(names) == 0 {
+		return
+	}
+	out, err := r.ex.Output(ctx, docker.StartWithDocker(r.r.UUID, names))
+	if err != nil {
+		if ctx.Err() == nil {
+			r.log.Logf("WARNING: could not set a restart policy for %s (%v): what the compose file gives none stays down after a restart of Docker or of the machine.",
+				strings.Join(names, ", "), err)
+		}
+		return
+	}
+	if set := strings.Fields(out); len(set) > 0 {
+		r.log.Logf(`The compose file names no restart policy for %s: set to "unless-stopped", as for every application, so that Docker starts it again after a restart of the machine. Write restart: "no" for a service that is meant to end.`,
+			strings.Join(set, ", "))
+	}
 }
 
 // broughtAlong returns the labels for the proxy that are not among the given ones.

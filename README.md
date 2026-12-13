@@ -231,6 +231,15 @@ What to know:
 Compose projects and services are updated by `docker compose up`, which replaces changed containers in
 place: expect a short interruption for those.
 
+**After a restart of the machine**, or of Docker, everything that was running starts again by itself:
+applications, databases, the proxy and compose services have a restart policy for that (`unless-stopped`).
+Compose would leave a service down whose file names none, so such a service is given the same policy once
+its project is up. What a compose file does say is kept, `restart: "no"` included. A service that has ended
+by then, or that another one waits for with `service_completed_successfully`, is a job and is left as it
+is. Write `restart: "no"` for a job that takes longer: one that still runs when the project is up would
+be started again each time it ends. The log of the deployment names the services that were given the
+policy.
+
 ## Concepts
 
 | Concept | What it is |

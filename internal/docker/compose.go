@@ -44,6 +44,32 @@ type ComposeService struct {
 	Build       json.RawMessage            `json:"build"`
 	Labels      LabelNames                 `json:"labels"`
 	PullPolicy  string                     `json:"pull_policy"`
+	Restart     string                     `json:"restart"`
+	Deploy      json.RawMessage            `json:"deploy"`
+	DependsOn   Dependencies               `json:"depends_on"`
+}
+
+// Dependencies are the services that a compose service waits for, each with what it waits for:
+// service_started, service_healthy or service_completed_successfully.
+type Dependencies map[string]string
+
+func (d *Dependencies) UnmarshalJSON(raw []byte) error {
+	deps := Dependencies{}
+	var mapping map[string]struct {
+		Condition string `json:"condition"`
+	}
+	var list []string // the short form; resolved, compose writes the long one
+	if err := json.Unmarshal(raw, &mapping); err == nil {
+		for name, dep := range mapping {
+			deps[name] = dep.Condition
+		}
+	} else if json.Unmarshal(raw, &list) == nil {
+		for _, name := range list {
+			deps[name] = "service_started"
+		}
+	}
+	*d = deps
+	return nil
 }
 
 // LabelNames are the names of the labels that a compose file gives the containers of a service.
@@ -148,6 +174,56 @@ func ComposeOverride(m *ComposeModel, o OverrideSpec) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// restartPolicyGiven reports whether the compose file says anything about restarting the service:
+// "restart", with "no" as good as any other value, or a restart policy in its "deploy" section.
+func (s ComposeService) restartPolicyGiven() bool {
+	if s.Restart != "" {
+		return true
+	}
+	var deploy struct {
+		RestartPolicy json.RawMessage `json:"restart_policy"`
+	}
+	if json.Unmarshal(s.Deploy, &deploy) != nil {
+		return false // no deploy section
+	}
+	return len(deploy.RestartPolicy) > 0 && string(deploy.RestartPolicy) != "null"
+}
+
+// WithoutRestartPolicy returns the services for which the compose file names no restart policy and
+// which are not jobs by its own words: a service that another one waits for to complete is meant to
+// end. Compose leaves a service without a policy down when it ends — and when Docker is restarted,
+// as it is with the machine.
+func (m *ComposeModel) WithoutRestartPolicy() []string {
+	jobs := map[string]bool{}
+	for _, svc := range m.Services {
+		for name, condition := range svc.DependsOn {
+			if condition == "service_completed_successfully" {
+				jobs[name] = true
+			}
+		}
+	}
+	var names []string
+	for _, name := range m.ServiceNames() {
+		if !jobs[name] && !m.Services[name].restartPolicyGiven() {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// StartWithDocker gives the running containers of the named services of a compose project the
+// restart policy that every other container GET.host starts has, and prints the services that had
+// such containers. A container that has ended is left as it is.
+func StartWithDocker(uuid string, services []string) string {
+	names := make([]string, len(services))
+	for i, s := range services {
+		names[i] = q(s)
+	}
+	return fmt.Sprintf(`for s in %s; do ids=$(docker ps -q --filter %s --filter "label=%s=$s" --filter label=com.docker.compose.oneoff=False); `+
+		`[ -n "$ids" ] || continue; docker update --restart unless-stopped $ids >/dev/null || exit 1; echo "$s"; done`,
+		strings.Join(names, " "), q("label="+ComposeProjectLabel+"="+ContainerName(uuid)), ComposeServiceLabel)
 }
 
 // Builds reports whether compose builds an image for one of the services.

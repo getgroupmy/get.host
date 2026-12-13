@@ -784,6 +784,58 @@ func TestComposeCountsOnlyRestartsSinceTheDeployment(t *testing.T) {
 	f.waitStatus(d, "failed")
 }
 
+// A service for which the compose file names no restart policy would stay down after a restart of
+// Docker or of the machine. Once the project is up, what still runs of such services is given the
+// policy of every other container — never a service the file says anything about, or a job.
+func TestComposeServicesWithoutRestartPolicyStartWithDocker(t *testing.T) {
+	const update = "docker update --restart unless-stopped"
+	deploy := func(model string, running string, fails error) (*fixture, *store.Deployment) {
+		t.Helper()
+		f := newFixture(t)
+		r := f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080}, &composeWorld{model: model, image: "null"})
+		f.answer(func(cmd string) (string, bool, error) {
+			if strings.Contains(cmd, update) {
+				return running, true, fails
+			}
+			return "", false, nil
+		})
+		f.start()
+		d, err := f.e.Enqueue(r, "manual", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.waitStatus(d, "success")
+		return f, d
+	}
+	const model = `{"services":{"web":{"image":"example/web:1","depends_on":{"migrate":{"condition":"service_completed_successfully"}}},` +
+		`"worker":{"image":"example/web:1"},"migrate":{"image":"example/web:1"},"db":{"image":"postgres:17","restart":"always"},"cron":{"image":"example/web:1","restart":"no"}}}`
+
+	// "worker" has ended by now (a job that nobody waits for): Docker lists only "web" as running
+	f, d := deploy(model, "web\n", nil)
+	cmd := f.ex.command(update)
+	if !strings.HasPrefix(cmd, "for s in 'web' 'worker'; do ids=$(docker ps -q ") {
+		t.Errorf("asked of the services without a policy that are no jobs, and of what runs: %s", cmd)
+	}
+	up, set := f.ex.lastStep("{{.State.Status}}|"), f.ex.step(update)
+	if up < 0 || set < up {
+		t.Errorf("the policy is set (%d) once the services are up (%d)\n%s", set, up, strings.Join(f.ex.cmds, "\n"))
+	}
+	f.hasLog(d, `The compose file names no restart policy for web: set to "unless-stopped"`)
+	if strings.Contains(f.logs(d), "worker") {
+		t.Errorf("a service that had ended is named as set:\n%s", f.logs(d))
+	}
+
+	// every service says what it wants: nothing is asked of Docker
+	f, d = deploy(`{"services":{"web":{"image":"example/web:1","restart":"no"},"db":{"image":"postgres:17","restart":"always"}}}`, "", nil)
+	if f.ex.ran(update) || strings.Contains(f.logs(d), "restart policy") {
+		t.Errorf("a compose file that names its policies was touched:\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+
+	// Docker refuses: the services are up all the same, and the log says what that means
+	f, d = deploy(oneService, "", errors.New("exit status 1: Error response from daemon: not supported"))
+	f.hasLog(d, "WARNING: could not set a restart policy for web (exit status 1: Error response from daemon: not supported)")
+}
+
 // composeGitApp adds an application that brings its own compose file, on a server where it ran as
 // a single container until now: previous lists that container as appDocker does.
 func (f *fixture) composeGitApp(cfg docker.AppConfig, w *composeWorld, previous *appDocker) *store.Resource {
