@@ -436,6 +436,29 @@ func TestComposeFilesCommand(t *testing.T) {
 	}
 }
 
+// The image of a service has a name before the service has containers: the one the file gives it,
+// or the one compose makes up for an image it builds.
+func TestComposeImageNames(t *testing.T) {
+	m, err := ParseComposeModel(`{"services":{"named":{"image":"example/web:1","build":{"context":"."}},"built":{"build":{"context":"."}},` +
+		`"plain":{"image":"redis:8","build":null},"neither":{}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for service, want := range map[string]string{
+		"named": "example/web:1", "built": "gh-u1-built gh-u1_built", "plain": "redis:8", "neither": "", "not in the file": "",
+	} {
+		if got := strings.Join(m.ImageNames(service, "gh-u1"), " "); got != want {
+			t.Errorf("%s: %q, want %q", service, got, want)
+		}
+	}
+	if !m.Builds() {
+		t.Error("the project builds two images")
+	}
+	if m, _ := ParseComposeModel(`{"services":{"plain":{"image":"redis:8","build":null},"neither":{}}}`); m == nil || m.Builds() {
+		t.Error("a project without a build section builds nothing")
+	}
+}
+
 func TestLifecycleCommandsUseLabels(t *testing.T) {
 	for _, cmd := range append(RemoveCommands("u1", true), ActionCommand("u1", "start"), ActionCommand("u1", "stop"), ActionCommand("u1", "restart"), LogsCommand("u1", 50, true), LogsCommand("u1", 50, false)) {
 		if strings.Contains(cmd, "docker compose") {

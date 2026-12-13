@@ -122,6 +122,35 @@ func ComposeOverride(m *ComposeModel, o OverrideSpec) (string, error) {
 	return b.String(), nil
 }
 
+// Builds reports whether compose builds an image for one of the services.
+func (m *ComposeModel) Builds() bool {
+	for _, svc := range m.Services {
+		if svc.builds() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s ComposeService) builds() bool {
+	return len(s.Build) > 0 && string(s.Build) != "null"
+}
+
+// ImageNames returns the names under which the image of a service can be on the server before the
+// service has containers: the name the compose file gives it or, for an image compose builds without
+// one, the names compose makes up — project-service, and project_service before 2022. The first
+// that exists is the one.
+func (m *ComposeModel) ImageNames(service, project string) []string {
+	svc := m.Services[service]
+	switch {
+	case svc.Image != "":
+		return []string{svc.Image}
+	case svc.builds():
+		return []string{project + "-" + service, project + "_" + service}
+	}
+	return nil
+}
+
 // RoutableMain reports whether the main service can join the networks of GET.host.
 func (m *ComposeModel) RoutableMain(main string) bool {
 	svc, ok := m.Services[main]

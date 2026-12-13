@@ -717,22 +717,22 @@ func TestComposeCountsOnlyRestartsSinceTheDeployment(t *testing.T) {
 		return f, d
 	}
 	// five restarts before, five now: nothing crashed
-	f, d := deploy(&composeWorld{before: "c1|5\n", states: "c1|web|/gh-x-web-1|running|none|5|0\n"})
+	f, d := deploy(&composeWorld{before: web1 + "|5\n", states: web1 + "|web|/gh-x-web-1|running|none|5|0\n"})
 	f.waitStatus(d, "success")
 
 	// three more since the deployment began
-	f, d = deploy(&composeWorld{before: "c1|5\n", states: "c1|web|/gh-x-web-1|running|none|8|0\n"})
+	f, d = deploy(&composeWorld{before: web1 + "|5\n", states: web1 + "|web|/gh-x-web-1|running|none|8|0\n"})
 	f.waitStatus(d, "failed")
 	f.hasLog(d, "service web: the container keeps crashing (restarted 3 times)")
 
 	// a container that compose created anew has no earlier count
-	f, d = deploy(&composeWorld{before: "c1|5\n", states: "c2|web|/gh-x-web-1|running|none|3|0\n"})
+	f, d = deploy(&composeWorld{before: web1 + "|5\n", states: web2 + "|web|/gh-x-web-1|running|none|3|0\n"})
 	f.waitStatus(d, "failed")
 
 	// a count below the earlier one was reset by a start: it is taken as it is
-	f, d = deploy(&composeWorld{before: "c1|5\n", states: "c1|web|/gh-x-web-1|running|none|1|0\n"})
+	f, d = deploy(&composeWorld{before: web1 + "|5\n", states: web1 + "|web|/gh-x-web-1|running|none|1|0\n"})
 	f.waitStatus(d, "success")
-	f, d = deploy(&composeWorld{before: "c1|5\n", states: "c1|web|/gh-x-web-1|running|none|3|0\n"})
+	f, d = deploy(&composeWorld{before: web1 + "|5\n", states: web1 + "|web|/gh-x-web-1|running|none|3|0\n"})
 	f.waitStatus(d, "failed")
 }
 
@@ -748,21 +748,14 @@ func (f *fixture) composeGitApp(cfg docker.AppConfig, w *composeWorld, previous 
 	ofApp := "--filter label=" + docker.LabelResource + "=" + r.UUID + " --filter label=" + docker.LabelDeploy
 	f.answer(func(cmd string) (string, bool, error) {
 		switch {
-		case strings.HasPrefix(cmd, "cat ") && strings.Contains(cmd, "compose.resolved.json"):
-			return w.model, true, nil
 		case cmd == "docker ps -aq "+ofApp:
 			return previous.old, true, nil
 		case cmd == "docker ps -q "+ofApp:
 			return previous.running, true, nil
 		case strings.HasPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}'"):
 			return previous.labels, true, nil
-		case strings.HasPrefix(cmd, "for c in $(docker ps -aq") && strings.Contains(cmd, "docker image inspect"):
-			return "null\n", true, nil
 		}
-		if out, ok := w.answer(cmd); ok {
-			return out, true, nil
-		}
-		return "", false, nil
+		return w.answer(cmd)
 	})
 	return r
 }
@@ -790,30 +783,127 @@ func TestSwitchToComposeRemovesThePreviousContainer(t *testing.T) {
 	f.hasLog(d, "This application ran as a single container until now", "Removing the application's previous container")
 }
 
-// If the services do not come up, they are stopped again and the single container keeps answering.
+// If the services do not come up, they go again and the single container keeps answering. Nothing of
+// them stays: they would count as a part of the application that is down, and the next "Restart"
+// would start them next to the previous container.
 func TestSwitchToComposeThatFailsKeepsThePreviousContainer(t *testing.T) {
 	f := newFixture(t)
 	prev := &appDocker{old: "old1", running: "old1"}
 	r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}},
-		&composeWorld{model: oneService, states: "c1|web|/gh-x-web-1|exited|none|0|1\n"}, prev)
+		&composeWorld{model: oneService, states: web1 + "|web|/gh-x-web-1|exited|none|0|1\n"}, prev)
 	prev.labels = liveLabels(r.UUID, 80)
 	f.start()
 	d, _ := f.e.Enqueue(r, "manual", "", "")
 	f.waitStatus(d, "failed")
-	stopServices := `ids=$(docker ps -q --filter label=` + docker.ComposeProjectLabel + `=gh-` + r.UUID + `); [ -z "$ids" ] || docker stop -t 15 $ids >/dev/null`
-	if f.ex.exact(stopServices) < 0 {
-		t.Errorf("the services were left running next to the previous container\n%s", strings.Join(f.ex.cmds, "\n"))
+	if f.ex.exact(removeServices(r)) < 0 {
+		t.Errorf("the services were left next to the previous container\n%s", strings.Join(f.ex.cmds, "\n"))
 	}
 	if f.ex.ran("docker rm -f -v old1") || f.ex.ran("docker stop -t 15 old1") || f.ex.ran("docker stop -t 30 old1") {
 		t.Error("the previous container was touched although the services never came up")
 	}
-	f.hasLog(d, "the application's previous container keeps answering")
+	f.hasLog(d, "Removing the services again: the application's previous container keeps answering")
+}
+
+// removeServices and stopServices are what happens to the services of a move to compose that failed.
+func removeServices(r *store.Resource) string {
+	return `ids=$(docker ps -aq --filter label=` + docker.ComposeProjectLabel + `=gh-` + r.UUID + `); [ -z "$ids" ] || { docker stop -t 15 $ids >/dev/null 2>&1; docker rm -f -v $ids >/dev/null; }`
+}
+
+func stopServices(r *store.Resource) string {
+	return `ids=$(docker ps -q --filter label=` + docker.ComposeProjectLabel + `=gh-` + r.UUID + `); [ -z "$ids" ] || docker stop -t 15 $ids >/dev/null`
+}
+
+// Services that were there before the deployment are not its to remove — and neither is anything
+// when Docker could not tell what was there: they are stopped.
+func TestSwitchToComposeThatFailsOnlyStopsServicesFromBefore(t *testing.T) {
+	for name, w := range map[string]*composeWorld{
+		"services from before": {model: oneService, before: web1 + "|0\n", states: web1 + "|web|/gh-x-web-1|exited|none|0|1\n"},
+		"nobody knows":         {model: oneService, unlisted: true, states: web1 + "|web|/gh-x-web-1|exited|none|0|1\n"},
+	} {
+		f := newFixture(t)
+		prev := &appDocker{old: "old1", running: "old1"}
+		r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, w, prev)
+		prev.labels = liveLabels(r.UUID, 80)
+		f.start()
+		d, _ := f.e.Enqueue(r, "manual", "", "")
+		f.waitStatus(d, "failed")
+		if f.ex.exact(stopServices(r)) < 0 || f.ex.ran("docker rm -f -v $ids") {
+			t.Errorf("%s: the services were not stopped, or were removed\n%s", name, strings.Join(f.ex.cmds, "\n"))
+		}
+		f.hasLog(d, "Stopping the services again: the application's previous container keeps answering")
+	}
+}
+
+// An image that compose builds is built before any container is created, and looked at under the
+// name compose gives it: a refused one changes nothing about what runs.
+func TestComposeBuildsFirstAndRefusesBeforeAnythingChanges(t *testing.T) {
+	const built = `{"services":{"web":{"build":{"context":"."}},"db":{"image":"postgres:17"}}}`
+	for _, name := range []string{"-web", "_web"} { // what compose calls the image today, and what it called it before 2022
+		f := newFixture(t)
+		w := &composeWorld{model: built, named: map[string]string{}}
+		r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, w, &appDocker{})
+		image := "gh-" + r.UUID + name
+		w.named[image] = `{"traefik.http.routers.x.rule":"Host(` + "`dash.example.com`" + `)"}`
+		f.start()
+		d, _ := f.e.Enqueue(r, "manual", "", "")
+		f.waitStatus(d, "failed")
+		build, look := f.ex.step(" -f '/srv/gethost/apps/"+r.UUID+"/compose.override.yml' build"), f.ex.step("docker image inspect -f '{{json .Config.Labels}}' '"+image+"'")
+		if build < 0 || look < build {
+			t.Fatalf("%s: built (%d), then looked at (%d)\n%s", name, build, look, strings.Join(f.ex.cmds, "\n"))
+		}
+		if f.ex.ran(" create --remove-orphans") || f.ex.ran(" up -d ") || f.ex.ran("docker rm -f") {
+			t.Errorf("%s: compose changed containers although the image was refused\n%s", name, strings.Join(f.ex.cmds, "\n"))
+		}
+		f.hasLog(d, "Building images", "image "+image+" brings its own rules for the proxy (labels traefik.http.routers.x.rule)")
+	}
+
+	// An image that is fine: built once, then the containers are created from what was looked at. One
+	// under the older name is not the image of this build, whatever it says.
+	f := newFixture(t)
+	w := &composeWorld{model: built, named: map[string]string{}}
+	r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, w, &appDocker{})
+	w.named["gh-"+r.UUID+"-web"], w.named["gh-"+r.UUID+"_web"] = "null", `{"traefik.enable":"true"}`
+	f.start()
+	d, _ := f.e.Enqueue(r, "manual", "", "")
+	f.waitStatus(d, "success")
+	build, create := f.ex.step("/compose.override.yml' build"), f.ex.step(" create --remove-orphans")
+	if build < 0 || create < build || !strings.HasSuffix(f.ex.command(" create --remove-orphans"), " create --remove-orphans") {
+		t.Errorf("built (%d), created (%d) with: %s", build, create, f.ex.command(" create --remove-orphans"))
+	}
+
+	// nothing to build: compose is not asked to
+	f = newFixture(t)
+	r = f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, &composeWorld{model: oneService}, &appDocker{})
+	f.start()
+	d, _ = f.e.Enqueue(r, "manual", "", "")
+	f.waitStatus(d, "success")
+	if f.ex.ran("/compose.override.yml' build") {
+		t.Errorf("compose was asked to build a project without a build section\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// Services that do not come up in time are shown with their last log lines: after a move to compose
+// that failed, the containers are gone.
+func TestComposeThatTakesTooLongShowsWhatIsNotUp(t *testing.T) {
+	wait := startupWait
+	startupWait = 20 * time.Millisecond
+	t.Cleanup(func() { startupWait = wait })
+	f := newFixture(t)
+	states := web1 + "|web|/gh-x-web-1|running|starting|0|0\n" + "2026-03-01T08:00:01Z/gh-x-db-1|db|/gh-x-db-1|running|healthy|0|0\n"
+	r := f.composeGitApp(docker.AppConfig{Port: 80}, &composeWorld{model: oneService, states: states}, &appDocker{})
+	f.start()
+	d, _ := f.e.Enqueue(r, "manual", "", "")
+	f.waitStatus(d, "failed")
+	f.hasLog(d, "Service web is not up — its last log lines:", "the services did not come up within")
+	if !f.ex.ran("docker logs --tail 20 'gh-x-web-1' 2>&1") || f.ex.ran("docker logs --tail 20 'gh-x-db-1'") {
+		t.Errorf("the logs of what is not up, and of nothing else\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
 }
 
 // Two versions that answer to the application's name on different ports cannot run side by side:
 // the single container is stopped first, and started again if the services do not come up.
 func TestSwitchToComposeOnAnotherPortStopsThePreviousContainerFirst(t *testing.T) {
-	for _, states := range []string{"", "c1|web|/gh-x-web-1|exited|none|0|1\n"} {
+	for _, states := range []string{"", web1 + "|web|/gh-x-web-1|exited|none|0|1\n"} {
 		f := newFixture(t)
 		prev := &appDocker{old: "old1", running: "old1"}
 		r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, &composeWorld{model: oneService, states: states}, prev)
@@ -845,7 +935,7 @@ func TestSwitchToComposeOnAnotherPortStopsThePreviousContainerFirst(t *testing.T
 func TestSwitchToComposeWithAStoppedPreviousContainer(t *testing.T) {
 	f := newFixture(t)
 	prev := &appDocker{old: "old1", labels: `{}`}
-	r := f.composeGitApp(docker.AppConfig{Port: 80}, &composeWorld{model: oneService, states: "c1|web|/gh-x-web-1|exited|none|0|1\n"}, prev)
+	r := f.composeGitApp(docker.AppConfig{Port: 80}, &composeWorld{model: oneService, states: web1 + "|web|/gh-x-web-1|exited|none|0|1\n"}, prev)
 	f.start()
 	d, _ := f.e.Enqueue(r, "manual", "", "")
 	f.waitStatus(d, "failed")

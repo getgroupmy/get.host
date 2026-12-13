@@ -172,12 +172,21 @@ func TestProxyIsStartedWithTheRouteKey(t *testing.T) {
 type composeWorld struct {
 	model string
 	image string
-	named map[string]string // labels of images that are on the server, by name
+	named map[string]string // labels of the images that are on the server, by name (nil: any image is, without labels)
 
-	before string // restart counts of the project's containers before the deployment: "id|count" lines
-	states string // the containers after it: "id|service|/name|status|health|restarts|exit code" lines
-	health string // their health check configurations (JSON), one per line
+	before   string // restart counts of the project's containers before the deployment: "container|count" lines
+	unlisted bool   // … which Docker cannot tell
+	states   string // the containers after it: "container|service|/name|status|health|restarts|exit code" lines
+	health   string // their health check configurations (JSON), one per line
+	noCreate bool   // compose fails to create the containers
 }
+
+// web1 is what composeContainer prints for the container of the service "web" in these tests, web2
+// for the one compose puts in its place when it creates the container again.
+const (
+	web1 = "2026-03-01T08:00:00.5Z/gh-x-web-1"
+	web2 = "2026-03-02T09:30:00.25Z/gh-x-web-1"
+)
 
 func (f *fixture) composeService(cfg docker.ServiceConfig, w *composeWorld) *store.Resource {
 	f.t.Helper()
@@ -195,41 +204,61 @@ func (f *fixture) composeService(cfg docker.ServiceConfig, w *composeWorld) *sto
 	f.t.Cleanup(func() { pollEvery = every })
 	inner := healthyDocker(r.UUID)
 	f.ex.handle = func(ctx context.Context, cmd string) (string, error) {
-		switch {
-		case strings.HasPrefix(cmd, "cat ") && strings.Contains(cmd, "compose.resolved.json"):
-			return w.model, nil
-		case strings.HasPrefix(cmd, "for c in $(docker ps -aq") && strings.Contains(cmd, "docker image inspect"):
-			return w.image + "\n", nil
-		case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}' "):
-			for name, labels := range w.named {
-				if strings.HasSuffix(cmd, " '"+name+"'") {
-					return labels + "\n", nil
-				}
-			}
-			return "", errors.New("exit status 1: No such image")
+		if w.named == nil {
+			w.named = map[string]string{} // a service is deployed from images that have to be there
 		}
-		if out, ok := w.answer(cmd); ok {
-			return out, nil
+		if out, known, err := w.answer(cmd); known {
+			return out, err
 		}
 		return inner(ctx, cmd)
 	}
 	return r
 }
 
-// answer covers what a deployment asks about the containers of the compose project.
-func (w *composeWorld) answer(cmd string) (string, bool) {
-	if !strings.HasPrefix(cmd, "ids=$(docker ps -aq --filter label="+docker.ComposeProjectLabel+"=") {
-		return "", false
-	}
+// answer covers what a deployment asks about a compose project: what the file resolves to, the
+// labels of images, and about the project's containers the three questions the engine has — and no other.
+func (w *composeWorld) answer(cmd string) (out string, known bool, err error) {
 	switch {
-	case strings.Contains(cmd, "'{{.Id}}|{{.RestartCount}}'"):
-		return w.before, true
-	case strings.Contains(cmd, "{{json .Config.Healthcheck}}"):
-		return w.health, true
-	case w.states != "":
-		return w.states, true
+	case strings.HasPrefix(cmd, "cat ") && strings.Contains(cmd, "compose.resolved.json"):
+		return w.model, true, nil
+	case strings.HasPrefix(cmd, "for c in $(docker ps -aq") && strings.Contains(cmd, "docker image inspect"):
+		if w.image == "" {
+			return "null\n", true, nil
+		}
+		return w.image + "\n", true, nil
+	case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}' ") && w.named != nil:
+		for name, labels := range w.named {
+			if strings.HasSuffix(cmd, " '"+name+"'") {
+				return labels + "\n", true, nil
+			}
+		}
+		return "", true, errors.New("exit status 1: No such image")
+	case strings.HasPrefix(cmd, "docker compose ") && strings.HasSuffix(cmd, " create --remove-orphans") && w.noCreate:
+		return "", true, errors.New("exit status 1: pull access denied")
 	}
-	return "c1|web|/gh-x-web-1|running|healthy|0|0\n", true
+	rest, ok := strings.CutPrefix(cmd, "ids=$(docker ps -aq --filter label="+docker.ComposeProjectLabel+"=")
+	if !ok {
+		return "", false, nil
+	}
+	_, format, asks := strings.Cut(rest, `); [ -z "$ids" ] || docker inspect -f `)
+	if !asks {
+		return "", false, nil // not a question: something is done to the containers
+	}
+	if w.unlisted && format == composeRestartCounts+" $ids" {
+		return "", true, errors.New("exit status 1: Cannot connect to the Docker daemon")
+	}
+	switch format {
+	case composeRestartCounts + " $ids":
+		return w.before, true, nil
+	case "'{{json .Config.Healthcheck}}' $ids":
+		return w.health, true, nil
+	case composeStates + " $ids":
+		if w.states != "" {
+			return w.states, true, nil
+		}
+		return web1 + "|web|/gh-x-web-1|running|healthy|0|0\n", true, nil
+	}
+	return "", true, errors.New("the Docker of this test has no answer to: " + cmd)
 }
 
 const twoServices = `{"services":{"web":{"image":"example/web:1"},"db":{"image":"postgres:17"}}}`
@@ -322,5 +351,44 @@ func TestComposeImageWithProxyLabelsNeverStarts(t *testing.T) {
 	}
 	if !f.ex.ran(" create --remove-orphans") || f.ex.ran(" up -d ") || f.ex.ran("docker network connect --alias") {
 		t.Error("the containers were started or connected although the image was refused")
+	}
+	// … and do not stay: the next "Start" would start them, and so would Docker when it starts
+	if look, drop := f.ex.step("docker image inspect -f '{{json .Config.Labels}}' \"$i\""), f.ex.exact(dropCreated(r)); drop < look || look < 0 {
+		t.Errorf("the containers that were created are still there (looked at %d, removed %d)\n%s", look, drop, strings.Join(f.ex.cmds, "\n"))
+	}
+	f.hasLog(d, "Removing the containers that were created for this deployment")
+}
+
+// dropCreated is the command that removes the containers of a compose project that never ran.
+func dropCreated(r *store.Resource) string {
+	return `ids=$(docker ps -aq --filter label=` + docker.ComposeProjectLabel + `=gh-` + r.UUID + ` --filter status=created); [ -z "$ids" ] || docker rm -f $ids >/dev/null`
+}
+
+// Nobody has looked at the image of a container that compose created before it gave up, either.
+func TestComposeThatCannotCreateItsContainersLeavesNoneBehind(t *testing.T) {
+	f := newFixture(t)
+	r := f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080, Domains: []string{"https://stack.example.com"}},
+		&composeWorld{model: `{"services":{"web":{"build":{"context":"."}},"db":{"image":"example/missing:1"}}}`, noCreate: true})
+	f.start()
+	d, err := f.e.Enqueue(r, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "failed")
+	if f.ex.exact(dropCreated(r)) < 0 || f.ex.ran(" up -d ") {
+		t.Errorf("containers that were created stay, or were started\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+
+	// without a domain the proxy reads nothing of the project: it is left as any failed deployment
+	f = newFixture(t)
+	r = f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080},
+		&composeWorld{model: `{"services":{"web":{"build":{"context":"."}}}}`, noCreate: true})
+	f.start()
+	if d, err = f.e.Enqueue(r, "manual", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "failed")
+	if f.ex.ran("--filter status=created") {
+		t.Errorf("containers of a project without a domain were removed\n%s", strings.Join(f.ex.cmds, "\n"))
 	}
 }

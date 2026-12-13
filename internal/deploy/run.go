@@ -847,15 +847,18 @@ func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
 }
 
 const (
-	startupWait   = 5 * time.Minute // for containers whose own health check is still "starting"
-	maxStartup    = time.Hour       // however much time a health check allows itself
-	stablePolls   = 5               // consecutive good polls before a container without health check counts as up
+	maxStartup    = time.Hour // however much time a health check allows itself
+	stablePolls   = 5         // consecutive good polls before a container without health check counts as up
 	maxRestarts   = 3
 	probeAttempts = 30
 )
 
-// pollEvery is how often a starting container is looked at (a variable for the tests).
-var pollEvery = 2 * time.Second
+// pollEvery is how often a starting container is looked at, startupWait how long one may take whose
+// own health check does not say (variables for the tests).
+var (
+	pollEvery   = 2 * time.Second
+	startupWait = 5 * time.Minute
+)
 
 // containerState is what docker inspect says about a starting container.
 type containerState struct {
@@ -865,7 +868,24 @@ type containerState struct {
 	ExitCode int
 }
 
-const inspectState = `'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.ExitCode}}'`
+// "docker inspect -f" runs a format against Docker's own type first, and only when that fails
+// against the plain JSON — where a container without a health check has no "Health" entry at all,
+// and reading it is an error. A format that reads .State.Health must therefore work with the type:
+// it cannot name ".Id", for one (the type calls it ID, the JSON Id).
+const stateFormat = `{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.ExitCode}}`
+
+// inspectState is what parseState reads, as a word for the shell.
+const inspectState = `'` + stateFormat + `'`
+
+// composeContainer tells one container of a compose project from the one that had its name before:
+// compose gives a container it creates again the same name.
+const composeContainer = `{{.Created}}{{.Name}}`
+
+// composeRestartCounts and composeStates are what composeRestarts and waitCompose read.
+const (
+	composeRestartCounts = `'` + composeContainer + `|{{.RestartCount}}'`
+	composeStates        = `'` + composeContainer + `|{{index .Config.Labels "` + docker.ComposeServiceLabel + `"}}|{{.Name}}|` + stateFormat + `'`
+)
 
 func parseState(s string) (containerState, bool) {
 	p := strings.Split(strings.TrimSpace(s), "|")
@@ -1193,22 +1213,32 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		}
 		r.log.Logf("Could not pull newer images; continuing with what is on the server.")
 	}
+	if c.build && model.Builds() {
+		// Before any container is created: the image of the main service can then be looked at while
+		// the containers of the last deployment still run.
+		r.log.Logf("Building images")
+		if err := r.sh(ctx, files.Command("build")); err != nil {
+			return err
+		}
+	}
 	// The service with the domains is the one container of the project whose labels the proxy reads,
 	// and with them those of its image (see docker.RouteLabels). An image that is already here is
 	// looked at before anything is replaced …
-	if image := model.Services[main].Image; routed && image != "" {
-		if labels, err := r.imageLabels(ctx, image); err == nil {
+	if routed {
+		for _, image := range model.ImageNames(main, project) {
+			labels, err := r.imageLabels(ctx, image)
+			if err != nil {
+				continue // not on the server under this name
+			}
 			if err := refuseProxyLabels(image, labels); err != nil {
 				return err
 			}
+			break
 		}
 	}
 	// Containers are created first and started second: in between, the main service joins the
 	// networks of GET.host (see docker.AttachMain), so it starts with all its networks in place.
-	create := "create --remove-orphans"
-	if c.build {
-		create += " --build"
-	}
+	const create = "create --remove-orphans"
 	attach := func() error {
 		if main == "" || !model.RoutableMain(main) {
 			return nil
@@ -1240,15 +1270,26 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 			stopFirst = true
 		}
 	}
+	fresh := false // the project had no containers before this deployment
 	keepPrevious := func() {
 		if len(previousRunning) == 0 {
 			return // nothing answered before: the project stays as it is, as after any failed start
 		}
 		cl, cancel := cleanup()
 		defer cancel()
-		r.log.Logf("Stopping the services again: the application's previous container keeps answering.")
-		r.ex.Run(cl, fmt.Sprintf(`ids=$(docker ps -q --filter label=%s=%s); [ -z "$ids" ] || docker stop -t 15 $ids >/dev/null`,
-			docker.ComposeProjectLabel, project), r.log)
+		if fresh {
+			// Nothing of the project existed before this deployment: what it started goes again, like a
+			// single container that failed. Left behind, the services would count as a part of the
+			// application that is down — and the next "Start" or "Restart" would start them next to
+			// the previous container.
+			r.log.Logf("Removing the services again: the application's previous container keeps answering.")
+			r.ex.Run(cl, fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || { docker stop -t 15 $ids >/dev/null 2>&1; docker rm -f -v $ids >/dev/null; }`,
+				docker.ComposeProjectLabel, project), r.log)
+		} else {
+			r.log.Logf("Stopping the services again: the application's previous container keeps answering.")
+			r.ex.Run(cl, fmt.Sprintf(`ids=$(docker ps -q --filter label=%s=%s); [ -z "$ids" ] || docker stop -t 15 $ids >/dev/null`,
+				docker.ComposeProjectLabel, project), r.log)
+		}
 		if stopFirst {
 			ids := strings.Join(previousRunning, " ")
 			r.ex.Run(cl, fmt.Sprintf("docker stop -t 30 %s >/dev/null 2>&1; docker start %s >/dev/null", ids, ids), r.log)
@@ -1259,33 +1300,27 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	}
 	// Docker counts the restarts of a container for as long as nobody starts it by hand: a service
 	// that crashed a few times last month and has run since must not be taken for one that crashes now.
-	restartsBefore := r.composeRestarts(ctx, project)
+	restartsBefore, listed := r.composeRestarts(ctx, project)
+	fresh = listed && len(restartsBefore) == 0
 	r.log.Logf("Creating containers")
-	if err := r.sh(ctx, files.Command(create)); err != nil {
-		return err
-	}
-	if routed {
+	err = r.sh(ctx, files.Command(create))
+	if err == nil && routed {
 		// … and the image the containers were really created from (it may have been built or pulled
 		// just now) before they start: the proxy does not look at containers that are not running.
-		out, err := r.ex.Output(ctx, docker.MainImageLabels(r.r.UUID, main))
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("could not read the labels of the image of service %s: %w", main, err)
+		err = r.createdImageAllowed(ctx, main)
+	}
+	if err != nil {
+		if routed {
+			// Containers of the main service that nobody has looked at, or that were refused, do not
+			// stay: the next "Start" would start them, and so would Docker itself when it starts, for
+			// a service with a restart policy.
+			r.log.Logf("Removing the containers that were created for this deployment: they are not started.")
+			cl, cancel := cleanup()
+			r.ex.Run(cl, fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s --filter status=created); [ -z "$ids" ] || docker rm -f $ids >/dev/null`,
+				docker.ComposeProjectLabel, project), r.log)
+			cancel()
 		}
-		for _, line := range strings.Split(out, "\n") {
-			var labels map[string]string
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			if err := json.Unmarshal([]byte(line), &labels); err != nil {
-				return fmt.Errorf("could not read the labels of the image of service %s: unexpected answer %q", main, line)
-			}
-			if err := refuseProxyLabels("of service "+main, labels); err != nil {
-				return err
-			}
-		}
+		return err
 	}
 	if err := attach(); err != nil {
 		return err
@@ -1334,21 +1369,46 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	return nil
 }
 
-// composeRestarts returns how often Docker has restarted each container of a compose project so far,
-// by container id.
-func (r *run) composeRestarts(ctx context.Context, project string) map[string]int {
-	counts := map[string]int{}
-	out, err := r.ex.Output(ctx, fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || docker inspect -f '{{.Id}}|{{.RestartCount}}' $ids`,
-		docker.ComposeProjectLabel, project))
+// createdImageAllowed looks at the image behind the containers of a compose project's main service,
+// started or not, the way refuseProxyLabels looks at an image.
+func (r *run) createdImageAllowed(ctx context.Context, main string) error {
+	out, err := r.ex.Output(ctx, docker.MainImageLabels(r.r.UUID, main))
 	if err != nil {
-		return counts
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("could not read the labels of the image of service %s: %w", main, err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		var labels map[string]string
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &labels); err != nil {
+			return fmt.Errorf("could not read the labels of the image of service %s: unexpected answer %q", main, line)
+		}
+		if err := refuseProxyLabels("of service "+main, labels); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// composeRestarts returns how often Docker has restarted each container of a compose project so far
+// (see composeContainer for what they are told apart by), and whether it could ask at all.
+func (r *run) composeRestarts(ctx context.Context, project string) (counts map[string]int, listed bool) {
+	counts = map[string]int{}
+	out, err := r.ex.Output(ctx, fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || docker inspect -f %s $ids`,
+		docker.ComposeProjectLabel, project, composeRestartCounts))
+	if err != nil {
+		return counts, false
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if id, n, ok := strings.Cut(strings.TrimSpace(line), "|"); ok {
 			counts[id], _ = strconv.Atoi(n)
 		}
 	}
-	return counts
+	return counts, true
 }
 
 // waitCompose waits until every container of a compose project is up. Containers that finished
@@ -1357,7 +1417,7 @@ func (r *run) composeRestarts(ctx context.Context, project string) map[string]in
 func (r *run) waitCompose(ctx context.Context, project string, restartsBefore map[string]int) error {
 	r.log.Logf("Waiting for the services to come up…")
 	ids := fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || `, docker.ComposeProjectLabel, project)
-	list := ids + fmt.Sprintf(`docker inspect -f '{{.Id}}|{{index .Config.Labels "%s"}}|{{.Name}}|'%s $ids`, docker.ComposeServiceLabel, inspectState)
+	list := ids + "docker inspect -f " + composeStates + " $ids"
 	budget := startupWait
 	if out, err := r.ex.Output(ctx, ids+`docker inspect -f '{{json .Config.Healthcheck}}' $ids`); err == nil {
 		for _, line := range strings.Split(out, "\n") {
@@ -1374,6 +1434,7 @@ func (r *run) waitCompose(ctx context.Context, project string, restartsBefore ma
 			return err
 		}
 		allUp, restarts, lines := true, 0, 0
+		var waiting [][2]string // service and container of what is not up yet
 		for _, line := range strings.Split(out, "\n") {
 			p := strings.SplitN(strings.TrimSpace(line), "|", 4)
 			if len(p) != 4 {
@@ -1403,6 +1464,7 @@ func (r *run) waitCompose(ctx context.Context, project string, restartsBefore ma
 			}
 			if !up || st.Health == "starting" {
 				allUp = false
+				waiting = append(waiting, [2]string{p[1], strings.TrimPrefix(p[2], "/")})
 			}
 		}
 		if lines == 0 {
@@ -1420,6 +1482,15 @@ func (r *run) waitCompose(ctx context.Context, project string, restartsBefore ma
 			stable = 0
 		}
 		if time.Now().After(deadline) {
+			for i, w := range waiting {
+				if i == 5 {
+					break // enough to see what is going on
+				}
+				r.log.Logf("Service %s is not up — its last log lines:", w[0])
+				c, cancel := cleanup()
+				r.ex.Run(c, "docker logs --tail 20 "+q(w[1])+" 2>&1", r.log)
+				cancel()
+			}
 			return fmt.Errorf("the services did not come up within %v", budget)
 		}
 		if err := sleep(ctx, pollEvery); err != nil {
