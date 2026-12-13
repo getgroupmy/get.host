@@ -37,6 +37,9 @@ func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (
 	}
 	var out string
 	err := e.Exclusive(r.ID, func() error {
+		// the status is brought up to date before the resource is released: a deployment that
+		// starts right after sets its own
+		defer e.RefreshResourceStatus(context.Background(), r)
 		ex, _, err := e.ExecutorForResource(r)
 		if err != nil {
 			return err
@@ -49,9 +52,6 @@ func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (
 		}
 		return err
 	})
-	if !errors.Is(err, ErrBusy) {
-		e.RefreshResourceStatus(context.Background(), r)
-	}
 	return out, err
 }
 
@@ -572,6 +572,7 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 	defer e.endDBJob(r.ID)
 	var out string
 	err = e.Exclusive(r.ID, func() error {
+		defer e.RefreshResourceStatus(context.Background(), r) // before the resource is released
 		ex, _, err := e.ExecutorForResource(r)
 		if err != nil {
 			return err
@@ -610,7 +611,6 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 	if err != nil && !errors.Is(err, ErrBackupMissing) { // that one is told apart by callers, and holds no output
 		err = errors.New(redactAll(err.Error(), cfg.Password, cfg.RootPassword))
 	}
-	e.RefreshResourceStatus(context.Background(), r)
 	return out, err
 }
 

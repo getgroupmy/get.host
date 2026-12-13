@@ -205,6 +205,10 @@ Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASS
   MariaDB drop the database and create it again from the backup. Redis and Valkey replace all keys, and the
   database is stopped and started for it.
 - Moving to a newer major version of a database usually needs a dump and a restore, not just a new image.
+- Deploying a database again replaces its container and keeps the data volume; the database is away for a
+  few seconds. Cancelling the deploy, stopping GET.host or a crash in that moment does not leave it stopped:
+  the new container is still started, and after a crash the next start of GET.host starts the database
+  again or, if its container is gone, deploys it once more.
 - MySQL passwords cannot contain `'` or `\` (the MySQL image cannot set such a password).
 
 ## Good to know
@@ -270,7 +274,7 @@ embedded).
   access to that server, so only invite people you trust. Only admins can manage users and instance
   settings.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. Cookie-authenticated writes require a
-  custom header (CSRF protection). Failed sign-ins are limited per address and per browser, so strangers
+  custom header (CSRF protection), and so do signing in and the first-run setup. Failed sign-ins are limited per address and per browser, so strangers
   guessing passwords cannot lock you out.
 - Secrets are masked in deployment logs. Env files are written with mode 0600 and deleted right after the
   container has been created.

@@ -1207,21 +1207,35 @@ func (r *run) database(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if r.quiet(ctx, "docker inspect "+q(name)+" >/dev/null 2>&1", nil) == nil {
+	replacing := r.quiet(ctx, "docker inspect "+q(name)+" >/dev/null 2>&1", nil) == nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// From stopping the running container to starting the new one nothing interrupts: neither a
+	// cancelled deployment nor a GET.host that is shutting down may leave the database stopped.
+	// Should GET.host die in between, its next start brings the database back (see
+	// Engine.settleDatabase).
+	if err := r.e.Store.SetDeploymentPhase(r.d.ID, store.PhaseRollout); err != nil {
+		return fmt.Errorf("could not record the progress of the deployment: %w", err)
+	}
+	swap, cancelSwap := cleanup()
+	defer cancelSwap()
+	if replacing {
 		r.log.Logf("Stopping the running %s container (the data volume is kept)", cfg.Engine)
-		if err := r.quiet(ctx, fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker rm -f -v %[1]s >/dev/null", q(name)), r.log); err != nil {
-			return err
+		if err := r.quiet(swap, fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker rm -f -v %[1]s >/dev/null", q(name)), r.log); err != nil {
+			r.ex.Run(swap, "docker start "+q(name)+" >/dev/null 2>&1", nil) // still there: it keeps serving
+			return fmt.Errorf("could not remove the running container: %w", err)
 		}
 	}
 	r.log.Logf("Starting %s container", cfg.Engine)
-	if err := r.sh(ctx, cmd); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	if err := r.sh(swap, cmd); err != nil {
 		c, cancel := cleanup()
 		r.ex.Run(c, "docker rm -f -v "+q(name)+" >/dev/null 2>&1", nil) // a container that was created but could not start
 		cancel()
 		return fmt.Errorf("the database container could not be started (the data volume is untouched; fix the settings and deploy again): %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err // cancelled meanwhile: the database runs, with the new settings
 	}
 	r.log.Logf("Waiting for the database to accept connections…")
 	if err := r.waitRunning(ctx, name); err != nil {

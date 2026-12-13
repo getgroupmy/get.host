@@ -497,6 +497,30 @@ func TestSetupLoginLogout(t *testing.T) {
 	c.do("GET", "/api/projects", nil).want(200)
 }
 
+// Signing in, the first-run setup and signing out need the header too: a form on another website
+// can neither create the first account on a fresh instance nor sign a browser in or out.
+func TestSigningInNeedsTheDashboardHeader(t *testing.T) {
+	h := newHarness(t)
+	elsewhere := h.client()
+	elsewhere.csrf = false
+	account := map[string]string{"email": "intruder@example.com", "password": "correct horse"}
+	elsewhere.do("POST", "/api/auth/setup", account).want(403)
+	if state := elsewhere.do("GET", "/api/auth/state", nil).want(200).object(); state["needs_setup"] != true {
+		t.Fatalf("an account was created by a request without the header: %v", state)
+	}
+
+	mine := h.client()
+	mine.do("POST", "/api/auth/setup", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(200)
+	mine.csrf = false
+	mine.do("POST", "/api/auth/logout", nil).want(403)
+	mine.do("GET", "/api/projects", nil).want(200) // still signed in
+
+	elsewhere.do("POST", "/api/auth/login", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(403)
+	elsewhere.do("GET", "/api/projects", nil).want(401)
+	elsewhere.csrf = true
+	elsewhere.do("POST", "/api/auth/login", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(200)
+}
+
 func TestMutationsNeedTheDashboardHeader(t *testing.T) {
 	h := newHarness(t)
 	c := h.signedIn(true)

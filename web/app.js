@@ -26,12 +26,21 @@ function h(tag, attrs, ...children) {
       else el.setAttribute(k, v === true ? '' : v);
     }
   }
-  for (const c of children.flat(Infinity)) {
-    if (c === null || c === undefined || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
+  attach(el, children);
   return el;
 }
+
+// nodes turns what may stand where children go (elements, text, numbers, lists of those, and
+// null/undefined/false for "nothing here") into DOM nodes.
+function nodes(children) {
+  return children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)
+    .map((c) => (c instanceof Node ? c : document.createTextNode(String(c))));
+}
+
+// attach appends children to an element, put replaces what the element holds. They are used instead of
+// el.append and el.replaceChildren, which would show a missing child as the word "null".
+function attach(el, ...children) { el.append(...nodes(children)); return el; }
+function put(el, ...children) { el.replaceChildren(...nodes(children)); return el; }
 
 async function request(method, path, body) {
   const init = { method, headers: { 'X-GetHost': '1' }, credentials: 'same-origin' };
@@ -114,13 +123,13 @@ function modal(title, body, opts = {}) {
   };
   const box = h('div', { class: 'modal' + (opts.wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true' }, h('h2', null, title), body);
   const row = h('div', { class: 'actions' });
-  (opts.buttons ? opts.buttons(close) : [h('button', { onclick: close }, 'Close')]).forEach((b) => row.append(b));
-  box.append(row);
-  bg.append(box);
+  (opts.buttons ? opts.buttons(close) : [h('button', { onclick: close }, 'Close')]).forEach((b) => attach(row, b));
+  attach(box, row);
+  attach(bg, box);
   bg.addEventListener('mousedown', (e) => { if (e.target === bg) dismiss(); });
   bg.closeModal = close;
   document.addEventListener('keydown', onKey);
-  document.body.append(bg);
+  document.add(body, bg);
   // forms start in their first field; a question starts on its answer — the safe one if the other destroys something
   const first = box.querySelector('input, textarea, select') || row.querySelector('button.primary') || row.querySelector('button');
   if (first) first.focus();
@@ -198,7 +207,7 @@ async function copyText(text) {
   } catch (e) { /* try the old way */ }
   const ta = h('textarea', { style: 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0', readonly: true });
   ta.value = text;
-  document.body.append(ta);
+  document.add(body, ta);
   ta.select();
   let done = false;
   try { done = document.execCommand('copy'); } catch (e) { done = false; }
@@ -232,7 +241,7 @@ function colorLog(pre, text) {
     if (line.startsWith('$ ')) cls = 'cmd';
     else if (/ERROR|failed|error:/i.test(line)) cls = 'err';
     else if (/successfully|Live at|passed/.test(line)) cls = 'ok';
-    pre.append(cls ? h('span', { class: cls }, line + '\n') : document.createTextNode(line + '\n'));
+    attach(pre, cls ? h('span', { class: cls }, line + '\n') : document.createTextNode(line + '\n'));
   }
 }
 
@@ -260,7 +269,7 @@ function layout(active, ...content) {
   const link = (href, icon, label, key) => h('a', { href, class: active === key ? 'active' : '' }, h('span', { html: ICONS[icon] }), label);
   const main = h('main', { class: 'main' }, content);
   const signOut = guard(async () => { await api('POST', '/api/auth/logout'); ME = null; if (location.hash === '#/login') route(); else location.hash = '#/login'; });
-  $app.replaceChildren(h('div', { class: 'shell' },
+  put($app, h('div', { class: 'shell' },
     h('aside', { class: 'sidebar' },
       h('a', { class: 'brand', href: '#/' }, h('img', { src: '/logo.svg', alt: '' }), h('span', null, 'GET', h('b', null, '.'), 'host')),
       h('nav', { class: 'nav' },
@@ -320,12 +329,13 @@ function authPage(setup) {
     e.preventDefault();
     busy(btn, async () => {
       await api('POST', setup ? '/api/auth/setup' : '/api/auth/login', { email: email.value, password: pw.value });
+      document.getElementById('toasts').replaceChildren(); // "invalid email or password" is over now
       // route() asks the server who is signed in now
       if (location.hash === '#/login' || location.hash === '') location.hash = '#/';
       else route();
     })();
   });
-  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'card' },
+  put($app, h('div', { class: 'auth' }, h('div', { class: 'card' },
     h('div', { class: 'brand' }, h('img', { src: '/logo.svg', alt: '' }), h('span', null, 'GET', h('b', null, '.'), 'host')),
     h('p', { class: 'lead' }, setup ? 'Welcome! Create the first admin account for this instance.' : 'Sign in to deploy and manage your apps.'),
     form)));
@@ -341,7 +351,7 @@ async function dashboardPage(nav) {
     const sc = data.status_counts || {};
     const recent = data.recent_deployments || [];
     const trouble = TROUBLE.reduce((n, s) => n + (sc[s] || 0), 0);
-    box.replaceChildren(
+    put(box,
       data.servers.some((s) => s.proxy_status !== 'running') ? h('div', { class: 'notice', style: 'margin-bottom:16px' },
         'The reverse proxy is not running on every server. Domains only work once it is started — open the server and click ', h('b', null, 'Start proxy'), '.') : null,
       h('div', { class: 'grid cols-4', style: 'margin-bottom:20px' },
@@ -382,11 +392,11 @@ async function projectsPage(nav) {
     h('button', { class: 'primary', onclick: () => projectDialog() }, 'New project')));
   const projects = await api('GET', '/api/projects');
   if (!projects.length) {
-    main.append(h('div', { class: 'empty' }, h('p', null, 'No projects yet. A project holds your apps, databases and services.'),
+    attach(main, h('div', { class: 'empty' }, h('p', null, 'No projects yet. A project holds your apps, databases and services.'),
       h('button', { class: 'primary', onclick: () => projectDialog() }, 'Create your first project')));
     return;
   }
-  main.append(h('div', { class: 'grid cols-3' }, projects.map((p) =>
+  attach(main, h('div', { class: 'grid cols-3' }, projects.map((p) =>
     h('a', { class: 'tile', href: p.environments && p.environments.length ? '#/env/' + p.environments[0].uuid : '#/projects' },
       h('div', { class: 'title' }, p.name),
       h('div', { class: 'meta' }, p.description || 'No description'),
@@ -448,11 +458,11 @@ async function environmentPage(nav, uuid) {
   const empty = h('div', { class: 'empty' }, h('p', null, 'Nothing here yet. Deploy an app from Git, a Docker image, a database or a one-click service.'),
     h('a', { class: 'btn primary', href: '#/new/' + uuid }, 'Add a resource'));
   const render = (resources) => {
-    grid.replaceChildren(...resources.map(resourceTile));
+    put(grid, ...resources.map(resourceTile));
     grid.classList.toggle('hidden', !resources.length);
     empty.classList.toggle('hidden', !!resources.length);
   };
-  main.append(grid, empty);
+  attach(main, grid, empty);
   render(data.resources);
   nav.poll(async () => render((await api('GET', '/api/environments/' + uuid)).resources), 6000);
 }
@@ -498,8 +508,8 @@ async function newResourcePage(nav, envUUID) {
     form.classList.remove('hidden');
     renderForm(k);
   };
-  kinds.forEach(([k, t, d]) => tiles.append(h('button', { class: 'choice', 'data-k': k, onclick: () => pick(k) }, h('b', null, t), h('small', null, d))));
-  main.append(h('div', { class: 'card' }, h('h2', null, '1. What do you want to deploy?'), tiles,
+  kinds.forEach(([k, t, d]) => attach(tiles, h('button', { class: 'choice', 'data-k': k, onclick: () => pick(k) }, h('b', null, t), h('small', null, d))));
+  attach(main, h('div', { class: 'card' }, h('h2', null, '1. What do you want to deploy?'), tiles,
     servers.length > 1 ? h('div', { class: 'field', style: 'margin:16px 0 0;max-width:340px' }, h('label', null, 'Server'), serverSel) : null), form);
 
   const create = async (body) => {
@@ -529,7 +539,7 @@ async function newResourcePage(nav, envUUID) {
         else cfg.build_pack = pack.value;
         return create({ kind: 'application', config: cfg, generate_domain: true, deploy: true });
       }));
-      form.append(h('h2', null, '2. Repository'),
+      attach(form, h('h2', null, '2. Repository'),
         field('Repository URL', url, 'Private repositories: use an SSH URL with a deploy key (Keys page), or an HTTPS URL that contains an access token (https://TOKEN@github.com/user/repo.git).'),
         h('div', { class: 'fields' }, field('Branch or tag', branch), field('Base directory', base, 'Subfolder for monorepos.'),
           k === 'compose' ? field('Compose file', composePath) : field('Build pack', pack, 'Auto: Dockerfile → Nixpacks → Node → static.'),
@@ -545,12 +555,12 @@ async function newResourcePage(nav, envUUID) {
       const btn = h('button', { class: 'primary' }, 'Create & deploy');
       btn.addEventListener('click', busy(btn, () => create({ kind: 'application', generate_domain: true, deploy: true,
         config: { source: 'image', image: image.value.trim(), port: +port.value, domains: lines(domain.value) } })));
-      form.append(h('h2', null, '2. Image'), h('div', { class: 'fields' }, field('Image', image), field('Port', port, 'Container port to route traffic to.')), field('Domain', domain, DOMAIN_HINT), btn);
+      attach(form, h('h2', null, '2. Image'), h('div', { class: 'fields' }, field('Image', image), field('Port', port, 'Container port to route traffic to.')), field('Domain', domain, DOMAIN_HINT), btn);
     } else if (k === 'database') {
       let engine = engines[0].id;
       const et = h('div', { class: 'choices' });
       const image = h('input', { placeholder: engines[0].default_image, spellcheck: 'false' });
-      engines.forEach((e) => et.append(h('button', { class: 'choice' + (e.id === engine ? ' on' : ''), 'data-e': e.id, onclick: () => {
+      engines.forEach((e) => attach(et, h('button', { class: 'choice' + (e.id === engine ? ' on' : ''), 'data-e': e.id, onclick: () => {
         engine = e.id; et.querySelectorAll('.choice').forEach((c) => c.classList.toggle('on', c.dataset.e === engine)); image.placeholder = e.default_image;
       } }, h('b', null, e.name), h('small', null, e.default_image))));
       const name = h('input', { placeholder: 'main-db', maxlength: 100 });
@@ -558,7 +568,7 @@ async function newResourcePage(nav, envUUID) {
       const btn = h('button', { class: 'primary' }, 'Create & start');
       btn.addEventListener('click', busy(btn, () => create({ kind: 'database', name: name.value.trim(), deploy: true,
         config: { engine, image: image.value.trim(), public_port: pub.value ? +pub.value : 0 } })));
-      form.append(h('h2', null, '2. Database'), et, h('div', { class: 'fields', style: 'margin-top:16px' }, field('Name', name), field('Image (optional)', image, 'Override the version, e.g. postgres:16-alpine.'),
+      attach(form, h('h2', null, '2. Database'), et, h('div', { class: 'fields', style: 'margin-top:16px' }, field('Name', name), field('Image (optional)', image, 'Override the version, e.g. postgres:16-alpine.'),
         field('Public port (optional)', pub, 'Publish on the host, e.g. 5432, to connect from your laptop. Anyone who can reach that port can try to log in.')),
       h('p', { class: 'hint' }, 'Credentials are generated automatically. Daily backups are enabled by default.'), btn);
     } else if (k === 'service') {
@@ -566,11 +576,11 @@ async function newResourcePage(nav, envUUID) {
       const grid = h('div', { class: 'choices' });
       const domain = h('input', { placeholder: 'status.example.com — leave empty to generate one', spellcheck: 'false' });
       const btn = h('button', { class: 'primary', disabled: true }, 'Create & deploy');
-      templates.forEach((t) => grid.append(h('button', { class: 'choice', 'data-t': t.id, onclick: () => {
+      templates.forEach((t) => attach(grid, h('button', { class: 'choice', 'data-t': t.id, onclick: () => {
         tpl = t.id; btn.disabled = false; grid.querySelectorAll('.choice').forEach((c) => c.classList.toggle('on', c.dataset.t === tpl));
       } }, h('span', { class: 'cat' }, t.category), h('b', null, t.name), h('small', null, t.description))));
       btn.addEventListener('click', busy(btn, () => create({ kind: 'service', template: tpl, generate_domain: true, deploy: true, config: { domains: lines(domain.value) } })));
-      form.append(h('h2', null, '2. Pick a service'), grid, h('div', { style: 'margin-top:16px' }, field('Domain', domain, DOMAIN_HINT)), btn);
+      attach(form, h('h2', null, '2. Pick a service'), grid, h('div', { style: 'margin-top:16px' }, field('Domain', domain, DOMAIN_HINT)), btn);
     }
   }
 }
@@ -600,13 +610,13 @@ async function resourcePage(nav, uuid, tab) {
   });
   const renderActions = () => {
     if (r.status === 'deploying') {
-      actionBox.replaceChildren(h('button', { onclick: busy(null, async () => {
+      put(actionBox, h('button', { onclick: busy(null, async () => {
         const deps = await api('GET', `/api/resources/${uuid}/deployments`);
         if (deps.length) location.hash = '#/d/' + deps[0].uuid;
       }) }, 'View the running deployment'));
       return;
     }
-    actionBox.replaceChildren(
+    put(actionBox,
       h('button', { onclick: act('restart', 'Restarted') }, 'Restart'),
       UP.includes(r.status) ? h('button', { onclick: act('stop', 'Stopped') }, 'Stop') : h('button', { onclick: act('start', 'Started') }, 'Start'),
       h('button', { class: 'primary', onclick: busy(null, async () => { const d = await api('POST', `/api/resources/${uuid}/deploy`, {}); location.hash = '#/d/' + d.uuid; }) }, deployLabel));
@@ -624,7 +634,7 @@ async function resourcePage(nav, uuid, tab) {
       [h('a', { href: '#/projects' }, 'Projects'), ' / ', h('a', { href: '#/env/' + r.environment_uuid }, r.project_name + ' · ' + r.environment_name)]),
     h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('a', { href: `#/r/${uuid}/${k}`, class: k === tab ? 'active' : '' }, l))));
   const body = h('div');
-  main.append(body);
+  attach(main, body);
   nav.poll(refresh, 5000);
   const renderers = { overview: tabOverview, config: tabConfig, env: tabEnv, deployments: tabDeployments, logs: tabLogs, backups: tabBackups, webhooks: tabWebhooks, danger: tabDanger };
   await renderers[tab](r, body, nav);
@@ -635,7 +645,7 @@ async function tabOverview(r, body, nav) {
   nav.check();
   const c = r.config;
   const dl = h('dl', { class: 'kv' });
-  const add = (k, v) => dl.append(h('dt', null, k), h('dd', null, v));
+  const add = (k, v) => attach(dl, h('dt', null, k), h('dd', null, v));
   if (r.urls.length) add('URLs', h('div', null, r.urls.map((u) => h('div', null, h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, u)))));
   if (r.kind === 'application') {
     if (c.source === 'git') { add('Repository', h('span', { class: 'mono' }, c.git_url)); add('Branch', c.branch); add('Build pack', c.build_pack); }
@@ -657,17 +667,17 @@ async function tabOverview(r, body, nav) {
   }
   add('Server', h('a', { href: '#/servers/' + r.server_uuid }, r.server_name));
   add('Created', new Date(r.created_at).toLocaleString());
-  body.append(h('div', { class: 'card' }, dl));
+  attach(body, h('div', { class: 'card' }, dl));
   if (r.urls.some((u) => /^https?:\/\/[^/]*\.localhost(:\d+)?(\/|$)/.test(u))) {
-    body.append(h('p', { class: 'hint', style: 'margin-top:12px' }, 'Addresses ending in .localhost only open in a browser on the server itself (and not in Safari before macOS 26). For addresses that work from other devices, set a wildcard domain in Settings.'));
+    attach(body, h('p', { class: 'hint', style: 'margin-top:12px' }, 'Addresses ending in .localhost only open in a browser on the server itself (and not in Safari before macOS 26). For addresses that work from other devices, set a wildcard domain in Settings.'));
   }
   if (r.kind === 'database') {
-    body.append(h('p', { class: 'hint', style: 'margin-top:12px' }, 'Apps on the same server reach this database at the internal URL (Docker network "gethost").'));
+    attach(body, h('p', { class: 'hint', style: 'margin-top:12px' }, 'Apps on the same server reach this database at the internal URL (Docker network "gethost").'));
   } else if (r.kind === 'application' && c.build_pack !== 'compose') {
-    body.append(h('p', { class: 'hint', style: 'margin-top:12px' }, 'Other apps on the same server reach this one at the internal address (Docker network "gethost").'));
+    attach(body, h('p', { class: 'hint', style: 'margin-top:12px' }, 'Other apps on the same server reach this one at the internal address (Docker network "gethost").'));
   }
   if (deps.length) {
-    body.append(h('h2', { style: 'margin:22px 0 10px' }, r.kind === 'database' ? 'History' : 'Latest deployments'), deploymentTable(r, deps.slice(0, 5)));
+    attach(body, h('h2', { style: 'margin:22px 0 10px' }, r.kind === 'database' ? 'History' : 'Latest deployments'), deploymentTable(r, deps.slice(0, 5)));
   }
 }
 
@@ -696,9 +706,9 @@ function deploymentTable(r, deps, withRollback) {
 
 async function tabDeployments(r, body, nav) {
   const table = h('div');
-  body.append(table);
+  attach(body, table);
   const render = (deps) => {
-    table.replaceChildren(deps.length ? deploymentTable(r, deps, r.kind === 'application') : h('div', { class: 'empty' }, 'No deployments yet.'));
+    put(table, deps.length ? deploymentTable(r, deps, r.kind === 'application') : h('div', { class: 'empty' }, 'No deployments yet.'));
   };
   const load = async () => render(await api('GET', `/api/resources/${r.uuid}/deployments`));
   await load();
@@ -716,7 +726,7 @@ async function tabLogs(r, body, nav) {
     if (atBottom) pre.scrollTop = pre.scrollHeight;
   };
   tail.addEventListener('change', load);
-  body.append(h('div', { class: 'row', style: 'margin-bottom:10px' }, h('button', { onclick: busy(null, load) }, 'Refresh'), tail,
+  attach(body, h('div', { class: 'row', style: 'margin-bottom:10px' }, h('button', { onclick: busy(null, load) }, 'Refresh'), tail,
     h('label', { class: 'check', style: 'margin:0' }, auto, 'Auto-refresh')), pre);
   await load();
   pre.scrollTop = pre.scrollHeight;
@@ -797,7 +807,7 @@ function valueEditor(value, isSecret) {
     }
     ed.get = () => el.value;
     ed.remask = maskable(el, isSecret);
-    wrap.replaceChildren(el);
+    put(wrap, el);
     if (focus) el.focus();
   };
   build(/\n/.test(value), value, false);
@@ -836,7 +846,7 @@ async function tabEnv(r, body, nav) {
       h('label', { class: 'check', title: 'Hide the value here and in deployment logs' }, secret, 'Secret'),
       h('button', { class: 'small icon-btn', title: 'Remove', onclick: () => row.remove() }, '✕'));
     row.read = () => ({ key: key.value.trim(), value: val.get(), is_build: build.checked, is_secret: secret.checked });
-    list.append(row);
+    attach(list, row);
     if (focus) key.focus();
   };
   vars.forEach((v) => addRow(v));
@@ -873,7 +883,7 @@ async function tabEnv(r, body, nav) {
     await api('PUT', `/api/resources/${r.uuid}/env`, rows().filter((x) => x.key));
     toast('Saved — deploy to apply');
   }));
-  body.append(h('div', { class: 'card' },
+  attach(body, h('div', { class: 'card' },
     h('p', { class: 'muted' }, r.kind === 'service'
       ? 'Variables are available to the compose file as ${NAME}. GH_PASSWORD_* / GH_SECRET_* values were generated for you.'
       : (r.config.build_pack === 'compose'
@@ -885,7 +895,7 @@ async function tabEnv(r, body, nav) {
 function tabWebhooks(r, body) {
   const w = r.webhooks || {};
   const secret = r.config.webhook_secret;
-  body.append(
+  attach(body,
     r.config.auto_deploy ? null : h('div', { class: 'notice warn', style: 'margin-bottom:14px' }, 'Automatic deployment is switched off (Configuration tab): pushes are ignored. The URL for CI jobs below still deploys.'),
     h('div', { class: 'card stack' },
       h('div', null, h('h3', null, 'GitHub, Gitea, Forgejo'), h('p', { class: 'muted' }, 'Repository → Settings → Webhooks → Add webhook. Content type: application/json. Events: just the push event.'),
@@ -898,7 +908,7 @@ function tabWebhooks(r, body) {
 function tabDanger(r, body) {
   const vols = h('input', { type: 'checkbox' });
   const kept = r.kind === 'database' ? 'The data volume and the backups stay on the server.' : 'Volumes and files it wrote stay on the server.';
-  body.append(h('div', { class: 'card', style: 'border-color:var(--danger)' },
+  attach(body, h('div', { class: 'card', style: 'border-color:var(--danger)' },
     h('h2', null, 'Delete ' + r.name),
     h('p', { class: 'muted' }, 'Stops and removes the containers and images of this resource. ' + kept),
     h('label', { class: 'check', style: 'margin:12px 0' }, vols, r.kind === 'database' ? 'Also delete the data volume and all backups (permanent data loss)' : 'Also delete its volumes and files (permanent data loss)'),
@@ -932,8 +942,8 @@ async function tabBackups(r, body, nav) {
   const run = h('button', { class: 'primary' }, 'Back up now');
   let stop = null;
   const render = (list) => {
-    if (!list.length) { table.replaceChildren(h('div', { class: 'empty' }, 'No backups yet.')); return; }
-    table.replaceChildren(h('div', { class: 'card flush' }, h('table', null,
+    if (!list.length) { put(table, h('div', { class: 'empty' }, 'No backups yet.')); return; }
+    put(table, h('div', { class: 'card flush' }, h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'File'), h('th', null, 'Status'), h('th', null, 'Size'), h('th', null, 'When'), h('th', null, ''))),
       h('tbody', null, list.map((b) => h('tr', null,
         h('td', { class: 'mono' }, b.filename, b.message ? h('div', { class: 'muted small' }, b.message.slice(0, 300)) : null),
@@ -972,7 +982,7 @@ async function tabBackups(r, body, nav) {
       await load().catch(() => { run.disabled = false; });
     }
   }));
-  body.append(h('div', { class: 'row', style: 'margin-bottom:12px' },
+  attach(body, h('div', { class: 'row', style: 'margin-bottom:12px' },
     h('span', { class: 'muted grow' }, 'Schedule: ', h('b', null, r.config.backup_schedule), r.config.backup_schedule === 'off' ? '' : ', keeping the last ' + r.config.backup_retention,
       '. Stored on the server under backups/', r.uuid, ' in the GET.host data directory.'), run), table);
   await load();
@@ -1004,7 +1014,7 @@ async function tabConfig(r, body, nav) {
       install_command: i(c.install_command), build_command: i(c.build_command), start_command: i(c.start_command), publish_dir: i(c.publish_dir),
       port: i(c.port, { type: 'number', min: 1, max: 65535 }), health_path: i(c.health_path, { placeholder: '/health' }),
       memory_limit: i(c.memory_limit, { placeholder: '512m' }), cpu_limit: i(c.cpu_limit, { placeholder: '1.5' }),
-      platform: h('select', null, [['', 'Native (arm64 on Apple silicon)'], ['linux/amd64', 'linux/amd64 (emulated on Apple silicon)'], ['linux/arm64', 'linux/arm64']].map(([v, l]) => h('option', { value: v, selected: (c.platform || '') === v }, l))),
+      platform: h('select', null, [['', 'Server default (arm64 on a Mac)'], ['linux/amd64', 'linux/amd64 (emulated on a Mac)'], ['linux/arm64', 'linux/arm64']].map(([v, l]) => h('option', { value: v, selected: (c.platform || '') === v }, l))),
       keep_images: i(c.keep_images, { type: 'number', min: 1, max: 20 }),
       rollout: h('select', null, [['', 'Automatic'], ['rolling', 'Always start the new version first'], ['stop-first', 'Always stop the old version first']].map(([v, l]) => h('option', { value: v, selected: (c.rollout || '') === v }, l))),
       domains: h('textarea', { rows: 3, spellcheck: 'false' }, (c.domains || []).join('\n')),
@@ -1012,7 +1022,7 @@ async function tabConfig(r, body, nav) {
       volumes: h('textarea', { rows: 2, placeholder: 'data:/app/data\n/Users/me/files:/files', spellcheck: 'false' }, (c.volumes || []).join('\n')),
       auto_deploy: h('input', { type: 'checkbox', checked: c.auto_deploy }),
     };
-    card.append(
+    attach(card,
       h('h3', { style: 'margin-top:8px' }, 'Source'),
       git ? field('Repository URL', f.git_url, 'An access token in the URL is stored, but shown as ********. Leave the stars in place to keep it.') : field('Image', f.image),
       git ? h('div', { class: 'fields' }, field('Branch or tag', f.branch), field('Base directory', f.base_dir), field('Build pack', f.build_pack), field('Deploy key', f.git_key_id, 'For SSH repository URLs.')) : null,
@@ -1048,7 +1058,7 @@ async function tabConfig(r, body, nav) {
     };
     maskable(f.password, () => true);
     maskable(f.root_password, () => true);
-    card.append(h('div', { class: 'fields' },
+    attach(card, h('div', { class: 'fields' },
       field('Image', f.image, 'Moving to a newer major version of a database usually needs a dump and restore, not just a new image.'),
       engine.has_users ? field('Database', i(c.db_name, { disabled: true })) : null,
       engine.has_users ? field('User', i(c.user, { disabled: true })) : null,
@@ -1066,7 +1076,7 @@ async function tabConfig(r, body, nav) {
     const domains = h('textarea', { rows: 2, spellcheck: 'false' }, (c.domains || []).join('\n'));
     const svc = i(c.main_service);
     const port = i(c.port, { type: 'number', min: 1, max: 65535 });
-    card.append(field('Domains', domains, 'One per line, routed to the service below.'),
+    attach(card, field('Domains', domains, 'One per line, routed to the service below.'),
       h('div', { class: 'fields' }, field('Exposed service', svc), field('Port', port)),
       field('docker-compose.yml', compose, 'Placeholders: ${GH_URL}, ${GH_HOST}, ${GH_PASSWORD_NAME}, ${GH_USER_NAME}, ${GH_SECRET_NAME}.'));
     collect = () => Object.assign({}, c, { compose: compose.value, domains: lines(domains.value), main_service: svc.value.trim(), port: +port.value });
@@ -1076,8 +1086,8 @@ async function tabConfig(r, body, nav) {
     toast('Saved — deploy to apply the changes');
     route(); // show what was stored (addresses are normalised, defaults filled in)
   }));
-  card.append(save);
-  body.append(card);
+  attach(card, save);
+  attach(body, card);
 }
 
 // ---------------------------------------------------------------- deployment view
@@ -1090,7 +1100,7 @@ async function deploymentPage(nav, uuid) {
   colorLog(pre, d.logs);
   const cancel = h('button', { class: 'danger' + (ACTIVE.includes(d.status) ? '' : ' hidden'), onclick: busy(null, async () => { await api('POST', `/api/deployments/${uuid}/cancel`); toast('Cancelling…'); }) }, 'Cancel');
   const meta = h('div', { class: 'muted small' });
-  const setMeta = () => meta.replaceChildren(d.trigger, d.commit_sha ? ' · ' + d.commit_sha.slice(0, 7) + ' ' + (d.commit_message || '').slice(0, 100) : '', d.started_at ? ' · ' + duration(d) : '');
+  const setMeta = () => put(meta, d.trigger, d.commit_sha ? ' · ' + d.commit_sha.slice(0, 7) + ' ' + (d.commit_message || '').slice(0, 100) : '', d.started_at ? ' · ' + duration(d) : '');
   setMeta();
   const back = d.resource_uuid ? '#/r/' + d.resource_uuid : null;
   nav.layout('projects',
@@ -1123,8 +1133,8 @@ async function serversPage(nav) {
   const main = nav.layout('servers', pageHead('Servers', 'Machines GET.host deploys to: this one, plus any Linux server reachable over SSH.',
     h('button', { class: 'primary', onclick: guard(() => serverForm()) }, 'Add server')));
   const table = h('div', { class: 'card flush' });
-  main.append(table);
-  const render = (servers) => table.replaceChildren(h('table', null,
+  attach(main, table);
+  const render = (servers) => put(table, h('table', null,
     h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Address'), h('th', null, 'Status'), h('th', null, 'Docker'), h('th', null, 'Proxy'))),
     h('tbody', null, servers.map((s) => h('tr', { class: 'click', onclick: () => { location.hash = '#/servers/' + s.uuid; } },
       h('td', null, h('b', null, s.name), s.description ? h('div', { class: 'muted small' }, s.description) : null),
@@ -1171,7 +1181,7 @@ async function serverPage(nav, uuid) {
   validate.addEventListener('click', busy(validate, async () => {
     const c = await api('POST', `/api/servers/${uuid}/validate`);
     const row = (good, label, detail) => h('div', { class: 'row', style: 'margin:4px 0' }, badge(good ? 'ready' : 'failed'), h('b', null, label), h('span', { class: 'muted' }, detail || ''));
-    checks.replaceChildren(h('div', { class: 'card', style: 'margin-top:14px' }, h('h3', null, 'Checks'),
+    put(checks, h('div', { class: 'card', style: 'margin-top:14px' }, h('h3', null, 'Checks'),
       row(c.reachable, 'Reachable', c.os ? `${c.os} ${c.arch}` : c.error),
       row(!!c.docker_version, 'Docker', c.docker_version || (c.reachable ? c.error : '')),
       row(!!c.compose_version, 'Docker Compose', c.compose_version || 'needed for compose projects and one-click services'),
@@ -1212,20 +1222,20 @@ async function serverPage(nav, uuid) {
     checks, out);
 
   const metrics = h('div', { class: 'card flush', style: 'margin-top:16px' }, h('div', { style: 'padding:16px' }, h('span', { class: 'muted' }, 'Loading usage…')));
-  main.append(h('h2', { style: 'margin:24px 0 10px' }, 'Resources'),
+  attach(main, h('h2', { style: 'margin:24px 0 10px' }, 'Resources'),
     resources.length ? h('div', { class: 'grid cols-3' }, resources.map(resourceTile))
       : h('div', { class: 'empty' }, 'No resources on this server yet.'),
     h('h2', { style: 'margin:24px 0 0' }, 'Usage'), metrics);
   const loadMetrics = async () => {
     try {
       const m = await api('GET', `/api/servers/${uuid}/metrics`);
-      metrics.replaceChildren(
+      put(metrics,
         h('div', { style: 'padding:14px 16px', class: 'muted small' }, h('div', null, m.memory), h('div', null, m.load), h('div', { class: 'mono' }, m.disk)),
         m.containers.length ? h('table', null, h('thead', null, h('tr', null, h('th', null, 'Container'), h('th', null, 'CPU'), h('th', null, 'Memory'), h('th', null, 'Net I/O'))),
           h('tbody', null, m.containers.map((c) => h('tr', null, h('td', { class: 'mono' }, c.name), h('td', null, c.cpu), h('td', null, c.mem, ' ', h('span', { class: 'muted' }, c.mem_pct)), h('td', { class: 'muted' }, c.net))))) : null);
     } catch (e) {
       if (e instanceof Stale) return;
-      metrics.replaceChildren(h('div', { style: 'padding:16px', class: 'muted' }, 'Could not read usage: ' + e.message));
+      put(metrics, h('div', { style: 'padding:16px', class: 'muted' }, 'Could not read usage: ' + e.message));
     }
   };
   loadMetrics();
@@ -1243,8 +1253,8 @@ async function keysPage(nav) {
   const main = nav.layout('keys', pageHead('Keys', 'SSH keys for remote servers and private Git repositories (deploy keys).',
     h('button', { class: 'primary', onclick: guard(keyForm) }, 'Add key')));
   const keys = await api('GET', '/api/keys');
-  if (!keys.length) { main.append(h('div', { class: 'empty' }, h('p', null, 'No keys yet.'), h('button', { class: 'primary', onclick: guard(keyForm) }, 'Generate a key'))); return; }
-  main.append(h('div', { class: 'stack' }, keys.map((k) => h('div', { class: 'card' },
+  if (!keys.length) { attach(main, h('div', { class: 'empty' }, h('p', null, 'No keys yet.'), h('button', { class: 'primary', onclick: guard(keyForm) }, 'Generate a key'))); return; }
+  attach(main, h('div', { class: 'stack' }, keys.map((k) => h('div', { class: 'card' },
     h('div', { class: 'row', style: 'margin-bottom:10px' }, h('b', { class: 'grow' }, k.name),
       h('button', { class: 'small danger', onclick: busy(null, async () => {
         if (!(await confirmDialog('Delete key', `Delete key "${k.name}"? A key that a server or an app still uses cannot be deleted.`, 'Delete', true))) return;
@@ -1291,7 +1301,7 @@ async function settingsPage(nav) {
   }));
   const lan = s.lan_ip ? `On your network this machine is ${s.lan_ip}: with http://${s.lan_ip}.sslip.io here, generated addresses work from every device on the network without any DNS setup. ` : '';
   const main = nav.layout('settings', pageHead('Settings', 'GET.host ' + (STATE.version || 'dev')));
-  main.append(h('div', { class: 'stack' },
+  attach(main, h('div', { class: 'stack' },
     h('div', { class: 'card' }, h('h2', null, 'Instance'),
       admin ? null : h('div', { class: 'notice', style: 'margin-bottom:14px' }, 'Only administrators can change these settings.'),
       h('div', { class: 'fields' },

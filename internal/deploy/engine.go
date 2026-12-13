@@ -52,11 +52,12 @@ type Engine struct {
 	Notifier Notifier
 
 	mu     sync.Mutex
-	queue  []int64           // deployment ids waiting for a worker
-	jobs   map[int64]*job    // running deployments by id
-	busy   map[int64]int64   // resource id -> running deployment id (0: held by an action)
-	parked map[int64][]int64 // resource id -> deployments waiting for the resource
-	dbJobs map[int64]bool    // databases with a backup or restore in progress
+	queue  []int64             // deployment ids waiting for a worker
+	jobs   map[int64]*job      // running deployments by id
+	busy   map[int64]int64     // resource id -> running deployment id (0: held by an action)
+	freed  map[int64]time.Time // resource id -> when it was last released
+	parked map[int64][]int64   // resource id -> deployments waiting for the resource
+	dbJobs map[int64]bool      // databases with a backup or restore in progress
 	wake   chan struct{}
 	wg     sync.WaitGroup
 	ctx    context.Context // ends when GET.host shuts down
@@ -70,6 +71,7 @@ func New(s *store.Store, dataDir string, n Notifier) *Engine {
 		Store: s, DataDir: dataDir, Notifier: n,
 		jobs:   map[int64]*job{},
 		busy:   map[int64]int64{},
+		freed:  map[int64]time.Time{},
 		parked: map[int64][]int64{},
 		dbJobs: map[int64]bool{},
 		wake:   make(chan struct{}, 1),
@@ -165,16 +167,25 @@ var (
 	undoStep  = 2 * time.Second
 )
 
-// settleInterrupted puts the server right after an application rollout that was cut off when
-// GET.host died: finished, if the new container had already taken over, undone otherwise. The
-// application is held meanwhile, so that its next deployment starts from a settled state.
+// settleInterrupted puts the server right after a deployment that was cut off when GET.host died.
+// An application rollout is finished, if the new container had already taken over, and undone
+// otherwise; a database whose container was being replaced is brought back up. The resource is
+// held meanwhile, so that its next deployment starts from a settled state.
 func (e *Engine) settleInterrupted(d *store.Deployment) {
 	if d.Phase == "" {
 		return // it had not touched a container yet
 	}
 	r, err := e.Store.ResourceByID(d.ResourceID)
-	if err != nil || r.Kind != store.KindApp {
+	if err != nil {
 		return
+	}
+	settle := e.settle
+	switch r.Kind {
+	case store.KindApp:
+	case store.KindDatabase:
+		settle = e.settleDatabase
+	default:
+		return // compose projects are brought up to date in place by docker compose
 	}
 	e.mu.Lock()
 	if _, taken := e.busy[r.ID]; taken {
@@ -186,7 +197,7 @@ func (e *Engine) settleInterrupted(d *store.Deployment) {
 	e.background(func(ctx context.Context) {
 		defer e.release(r.ID)
 		for attempt := 1; ; attempt++ {
-			err := e.settle(ctx, r, d)
+			err := settle(ctx, r, d)
 			if ctx.Err() != nil {
 				return
 			}
@@ -222,6 +233,61 @@ func (e *Engine) settle(ctx context.Context, r *store.Resource, d *store.Deploym
 		return s.finish()
 	}
 	return s.undo()
+}
+
+// How an interrupted replacement of a database container is watched: the container may still be
+// on its way down (docker stop gives it a minute), or about to be started by a command that
+// outlived GET.host. One that stays away is deployed again.
+var (
+	dbWatch = 75 * time.Second
+	dbGone  = 10 * time.Second
+)
+
+// settleDatabase makes sure a database runs again after the replacement of its container was cut
+// off: a stopped container is started, a missing one is deployed again. The data volume is never
+// touched.
+func (e *Engine) settleDatabase(ctx context.Context, r *store.Resource, d *store.Deployment) error {
+	ex, _, err := e.ExecutorForResource(r)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, dbWatch+2*time.Minute)
+	defer cancel()
+	s := &settler{ctx: ctx, ex: ex, e: e, d: d}
+	name := docker.ContainerName(r.UUID)
+	const gone = "gone"
+	state := fmt.Sprintf("docker info >/dev/null 2>&1 || exit 1; docker inspect -f '{{.State.Status}}' %s 2>/dev/null || echo %s", q(name), gone)
+	missing := time.Duration(0)
+	for waited := time.Duration(0); ; waited += undoStep {
+		out, err := ex.Output(ctx, state)
+		if err != nil {
+			return errors.New(firstLine(out, err))
+		}
+		switch out {
+		case "running", "restarting", "paused":
+			missing = 0
+		case gone:
+			if missing += undoStep; missing >= dbGone {
+				if _, err := e.Enqueue(r, "after an interruption", "", ""); err != nil {
+					return err
+				}
+				s.say("the database container was gone: deploying the database again")
+				return nil
+			}
+		default: // exited, created …
+			missing = 0
+			if err := s.docker("start", []string{q(name)}); err != nil {
+				return err
+			}
+			s.say("started the database again")
+		}
+		if waited >= dbWatch {
+			return nil
+		}
+		if err := sleep(ctx, undoStep); err != nil {
+			return err
+		}
+	}
 }
 
 type settler struct {
@@ -482,6 +548,18 @@ func (e *Engine) Deploying(resourceID int64) bool {
 	return e.busy[resourceID] != 0
 }
 
+// Settled reports whether nothing has worked on the resource since the given moment: no deployment
+// or action holds it now, and none has let go of it since. What was observed on the server at that
+// moment is then still true of the resource.
+func (e *Engine) Settled(resourceID int64, since time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, taken := e.busy[resourceID]; taken {
+		return false
+	}
+	return !e.freed[resourceID].After(since)
+}
+
 // serverBusy reports whether a deployment is running on the server.
 func (e *Engine) serverBusy(serverID int64) bool {
 	e.mu.Lock()
@@ -531,6 +609,7 @@ func (e *Engine) release(resourceID int64) {
 	e.mu.Lock()
 	delete(e.jobs, e.busy[resourceID]) // no job has the id 0 that an action holds a resource with
 	delete(e.busy, resourceID)
+	e.freed[resourceID] = time.Now()
 	next := e.parked[resourceID]
 	delete(e.parked, resourceID)
 	e.queue = append(e.queue, next...)

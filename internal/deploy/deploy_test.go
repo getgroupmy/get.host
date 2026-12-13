@@ -1480,3 +1480,252 @@ func TestActionDuringADeploymentIsTurnedAway(t *testing.T) {
 	close(release)
 	f.waitStatus(d, "success")
 }
+
+// ---------------- databases: nothing may leave one stopped ----------------
+
+// databaseStarted tells whether the container of the test database was started.
+func (f *fixture) databaseStarted() bool {
+	return f.ex.ran("docker run -d --name " + q(docker.ContainerName(f.db.UUID)))
+}
+
+// A deployment that is cancelled while the running container is being stopped still starts the
+// new one: the cancellation must not leave the database down.
+func TestCancelDoesNotLeaveADatabaseStopped(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	stopping, goOn := f.blockOn("docker stop -t 60")
+	d, _ := f.e.Enqueue(f.db, "manual", "", "")
+	<-stopping
+	if !f.e.Cancel(d) {
+		t.Fatal("cancelling a running deployment should succeed")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := f.status(d); got != "running" {
+		t.Fatalf("the deployment ended (%s) while the database was stopped", got)
+	}
+	close(goOn)
+	f.waitStatus(d, "cancelled")
+	if !f.databaseStarted() {
+		t.Errorf("the database was stopped and never started again\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// The same when GET.host shuts down in that moment: it waits for the new container.
+func TestShutdownDoesNotLeaveADatabaseStopped(t *testing.T) {
+	f := newFixture(t)
+	stop := f.start()
+	stopping, goOn := f.blockOn("docker stop -t 60")
+	d, _ := f.e.Enqueue(f.db, "manual", "", "")
+	<-stopping
+	stop()
+	if f.e.Wait(150 * time.Millisecond) {
+		t.Fatal("the engine stopped while the database was down")
+	}
+	close(goOn)
+	if !f.e.Wait(10 * time.Second) {
+		t.Fatal("engine did not stop")
+	}
+	if got := f.status(d); got != "cancelled" {
+		t.Errorf("status %q", got)
+	}
+	if !f.databaseStarted() {
+		t.Errorf("the database was stopped and never started again\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// A running container that cannot be removed keeps serving, and the deployment says why it failed.
+func TestDatabaseThatCannotBeReplacedKeepsRunning(t *testing.T) {
+	f := newFixture(t)
+	inner := f.ex.handle
+	f.ex.handle = func(ctx context.Context, cmd string) (string, error) {
+		if strings.Contains(cmd, "docker stop -t 60") {
+			return "", errors.New("exit status 1")
+		}
+		return inner(ctx, cmd)
+	}
+	f.start()
+	d, _ := f.e.Enqueue(f.db, "manual", "", "")
+	f.waitStatus(d, "failed")
+	if f.databaseStarted() {
+		t.Error("a second container was started although the first one is still there")
+	}
+	if !f.ex.ran("docker start " + q(docker.ContainerName(f.db.UUID))) {
+		t.Errorf("the container that could not be removed was not started again\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	if !strings.Contains(f.logs(d), "could not remove the running container") {
+		t.Errorf("log:\n%s", f.logs(d))
+	}
+}
+
+// dbInterrupted records a database deployment that was replacing the container when GET.host
+// died. The container is then found in the given states, one answer per look.
+func (f *fixture) dbInterrupted(states ...string) (*store.Deployment, *crashed) {
+	f.t.Helper()
+	every, watch, gone, step := settleEvery, dbWatch, dbGone, undoStep
+	settleEvery, dbWatch, dbGone, undoStep = 20*time.Millisecond, 120*time.Millisecond, 30*time.Millisecond, 10*time.Millisecond
+	f.t.Cleanup(func() { settleEvery, dbWatch, dbGone, undoStep = every, watch, gone, step })
+	d, err := f.st.CreateDeployment(f.db.ID, "manual", "", "")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.st.StartDeployment(d.ID)
+	f.st.SetResourceStatus(f.db.ID, "deploying")
+	if err := f.st.SetDeploymentPhase(d.ID, store.PhaseRollout); err != nil {
+		f.t.Fatal(err)
+	}
+	c := &crashed{}
+	inner := f.ex.handle
+	f.ex.handle = func(ctx context.Context, cmd string) (string, error) {
+		if strings.Contains(cmd, "docker inspect -f '{{.State.Status}}' "+q(docker.ContainerName(f.db.UUID))) {
+			return c.next("state", states)
+		}
+		return inner(ctx, cmd)
+	}
+	return d, c
+}
+
+func (f *fixture) deployments(r *store.Resource) []store.Deployment {
+	f.t.Helper()
+	all, err := f.st.Deployments(r.ID, 50)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return all
+}
+
+// GET.host died after the new container was started: there is nothing to repair.
+func TestInterruptedDatabaseSwapThatWasDone(t *testing.T) {
+	f := newFixture(t)
+	d, c := f.dbInterrupted("running")
+	f.start()
+	f.waitStatus(d, "failed")
+	if !f.held(f.db) {
+		t.Error("the database is not held while it is watched")
+	}
+	f.free(f.db)
+	if c.polls("state") < 3 {
+		t.Errorf("the container was looked at %d times: it was not watched", c.polls("state"))
+	}
+	if f.ex.ran("docker start ") || len(f.deployments(f.db)) != 1 {
+		t.Errorf("a running database was touched\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	if cur, _ := f.st.ResourceByID(f.db.ID); cur.Status != "running" {
+		t.Errorf("status %q after the clean-up", cur.Status)
+	}
+}
+
+// GET.host died while the running container was being stopped: the container is started again.
+func TestInterruptedDatabaseSwapStartsTheStoppedContainer(t *testing.T) {
+	f := newFixture(t)
+	d, _ := f.dbInterrupted("running", "exited", "running")
+	f.start()
+	f.waitStatus(d, "failed")
+	f.free(f.db)
+	if !f.ex.ran("docker start " + q(docker.ContainerName(f.db.UUID))) {
+		t.Fatalf("the stopped database was not started\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	if !strings.Contains(f.logs(d), "started the database again") {
+		t.Errorf("log:\n%s", f.logs(d))
+	}
+	if len(f.deployments(f.db)) != 1 {
+		t.Error("the database was deployed again although its container only had to be started")
+	}
+}
+
+// GET.host died between removing the old container and starting the new one: the database is
+// deployed again, on its untouched data volume.
+func TestInterruptedDatabaseSwapDeploysAMissingContainerAgain(t *testing.T) {
+	f := newFixture(t)
+	d, _ := f.dbInterrupted("gone")
+	f.start()
+	f.waitStatus(d, "failed")
+	f.waitFor("a new deployment of the database", func() bool { return len(f.deployments(f.db)) == 2 })
+	var again store.Deployment
+	for _, x := range f.deployments(f.db) {
+		if x.ID != d.ID {
+			again = x
+		}
+	}
+	if again.Trigger != "after an interruption" {
+		t.Errorf("trigger %q", again.Trigger)
+	}
+	f.waitStatus(&again, "success")
+	if !f.databaseStarted() {
+		t.Errorf("no container was started\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	if !strings.Contains(f.logs(d), "deploying the database again") {
+		t.Errorf("log:\n%s", f.logs(d))
+	}
+	if f.ex.ran("docker volume rm") {
+		t.Error("the data volume was touched")
+	}
+}
+
+// A container that is missing for a moment (it is being replaced by a command that survived the
+// crash) is not taken for a lost database.
+func TestInterruptedDatabaseSwapIgnoresAShortGap(t *testing.T) {
+	f := newFixture(t)
+	d, _ := f.dbInterrupted("gone", "running")
+	f.start()
+	f.waitStatus(d, "failed")
+	f.free(f.db)
+	if len(f.deployments(f.db)) != 1 || f.ex.ran("docker start ") {
+		t.Errorf("a container that was only missing for a moment was replaced\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// ---------------- what the status sync may believe ----------------
+
+// Settled tells the status sync whether a look at the containers is still worth anything: not
+// while the resource is worked on, and not when that work ended after the look.
+func TestSettled(t *testing.T) {
+	f := newFixture(t)
+	early := time.Now()
+	if !f.e.Settled(f.db.ID, early) {
+		t.Fatal("a resource nothing ever worked on is not settled")
+	}
+	inside, leave, left := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		f.e.Exclusive(f.db.ID, func() error { close(inside); <-leave; return nil })
+		close(left)
+	}()
+	<-inside
+	if f.e.Settled(f.db.ID, time.Now()) {
+		t.Error("settled while an action holds the resource")
+	}
+	close(leave)
+	<-left
+	if f.e.Settled(f.db.ID, early) {
+		t.Error("a look from before the action is still believed")
+	}
+	time.Sleep(2 * time.Millisecond)
+	if !f.e.Settled(f.db.ID, time.Now()) {
+		t.Error("a look from after the action is not believed")
+	}
+}
+
+// An action records the new status before it lets go of the resource, so nothing that starts
+// right after it (a deployment, the status sync) is overwritten by a late look.
+func TestActionRecordsTheStatusBeforeLettingGo(t *testing.T) {
+	f := newFixture(t)
+	looking, goOn := f.blockOn(docker.PSCommand)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.e.Action(context.Background(), f.db, "restart")
+		done <- err
+	}()
+	<-looking
+	if !f.held(f.db) {
+		t.Error("the resource was released before its status was recorded")
+	}
+	close(goOn)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := f.st.ResourceByID(f.db.ID); cur.Status != "running" {
+		t.Errorf("status %q after the action", cur.Status)
+	}
+	if f.held(f.db) {
+		t.Error("the resource is still held after the action")
+	}
+}

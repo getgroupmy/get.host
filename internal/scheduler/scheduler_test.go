@@ -1,11 +1,159 @@
 package scheduler
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/getgroupmy/get.host/internal/deploy"
+	"github.com/getgroupmy/get.host/internal/docker"
+	"github.com/getgroupmy/get.host/internal/executor"
 	"github.com/getgroupmy/get.host/internal/store"
 )
+
+// fakeServer answers commands with a handler, as a server would.
+type fakeServer struct {
+	handle func(cmd string) (string, error)
+}
+
+func (f *fakeServer) Run(ctx context.Context, cmd string, out io.Writer) error {
+	text, err := f.handle(cmd)
+	if out != nil {
+		io.WriteString(out, text)
+	}
+	return err
+}
+
+func (f *fakeServer) Output(ctx context.Context, cmd string) (string, error) {
+	var b bytes.Buffer
+	err := f.Run(ctx, cmd, &b)
+	return strings.TrimSpace(b.String()), err
+}
+
+func (f *fakeServer) WriteFile(context.Context, string, []byte, os.FileMode) error { return nil }
+func (f *fakeServer) OS(context.Context) string                                    { return "linux" }
+func (f *fakeServer) BaseDir() string                                              { return "/srv/gethost" }
+
+type world struct {
+	st *store.Store
+	sv *store.Server
+	r  *store.Resource
+	ex *fakeServer
+	s  *Scheduler
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.DB.Close() })
+	sv, err := st.CreateServer(&store.Server{Name: "local", Host: "localhost", IsLocal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.CreateProject("demo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := st.CreateResource(&store.Resource{EnvironmentID: p.Environments[0].ID, ServerID: sv.ID, Kind: store.KindApp, Name: "web", Config: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &world{st: st, sv: sv, r: r, ex: &fakeServer{}}
+	e := deploy.New(st, t.TempDir(), nil)
+	e.Dial = func(*store.Server) (executor.Executor, error) { return w.ex, nil }
+	w.s = &Scheduler{Store: st, Engine: e, servers: map[int64]*serverState{}}
+	return w
+}
+
+func (w *world) status(t *testing.T) string {
+	t.Helper()
+	cur, err := w.st.ResourceByID(w.r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cur.Status
+}
+
+// The status sync writes down what the containers say.
+func TestSyncRecordsWhatTheServerSays(t *testing.T) {
+	w := newWorld(t)
+	w.st.SetResourceStatus(w.r.ID, "running")
+	w.ex.handle = func(cmd string) (string, error) {
+		if cmd == docker.PSCommand {
+			return w.r.UUID + "||exited|Exited (1) 2 seconds ago\n", nil
+		}
+		return "", nil
+	}
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "exited" {
+		t.Fatalf("status %q, want exited", got)
+	}
+}
+
+// While the sync looks at the server, an action starts the application and records "running".
+// What the sync saw is older than that and must not turn the application into a stopped one.
+func TestSyncDoesNotOverwriteANewerStatusWithAnOlderLook(t *testing.T) {
+	w := newWorld(t)
+	w.st.SetResourceStatus(w.r.ID, "exited")
+	w.ex.handle = func(cmd string) (string, error) {
+		if cmd != docker.PSCommand {
+			return "", nil
+		}
+		answer := w.r.UUID + "||exited|Exited (1) 2 seconds ago\n" // the look, taken now
+		// … and before the answer arrives, the application is started
+		if err := w.s.Engine.Exclusive(w.r.ID, func() error {
+			w.st.SetResourceStatus(w.r.ID, "running")
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+		return answer, nil
+	}
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "running" {
+		t.Fatalf("status %q: an older look overwrote what the action recorded", got)
+	}
+
+	// the next round sees the server as it is now and is believed again
+	w.ex.handle = func(cmd string) (string, error) {
+		if cmd == docker.PSCommand {
+			return w.r.UUID + "||exited|Exited (1) 1 second ago\n", nil
+		}
+		return "", nil
+	}
+	time.Sleep(2 * time.Millisecond)
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	if got := w.status(t); got != "exited" {
+		t.Fatalf("status %q: a fresh look was not believed", got)
+	}
+}
+
+// A resource that is being worked on right now is left alone.
+func TestSyncLeavesAHeldResourceAlone(t *testing.T) {
+	w := newWorld(t)
+	w.st.SetResourceStatus(w.r.ID, "deploying")
+	w.ex.handle = func(cmd string) (string, error) { return "", nil } // no container yet
+	inside, leave, left := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		w.s.Engine.Exclusive(w.r.ID, func() error { close(inside); <-leave; return nil })
+		close(left)
+	}()
+	<-inside
+	w.s.syncServer(context.Background(), w.sv, &serverState{})
+	close(leave)
+	<-left
+	if got := w.status(t); got != "deploying" {
+		t.Fatalf("status %q: the sync wrote over a resource that was being worked on", got)
+	}
+}
 
 func TestBackupInterval(t *testing.T) {
 	for schedule, want := range map[string]time.Duration{

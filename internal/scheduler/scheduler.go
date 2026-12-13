@@ -113,6 +113,7 @@ func (s *Scheduler) syncStatuses(ctx context.Context) {
 func (s *Scheduler) syncServer(parent context.Context, sv *store.Server, st *serverState) {
 	ctx, cancel := context.WithTimeout(parent, syncTimeout)
 	defer cancel()
+	seen := time.Now() // what the server says below is how things were at this moment, or later
 	state := "ready"
 	var states map[string][]string
 	ex, err := s.Engine.ExecutorFor(sv)
@@ -165,7 +166,9 @@ func (s *Scheduler) syncServer(parent context.Context, sv *store.Server, st *ser
 	}
 	for i := range resources {
 		r := &resources[i]
-		if s.Engine.Deploying(r.ID) {
+		// A deployment or an action that worked on the resource since has recorded its own, newer
+		// status: what was seen before it finished would turn a running application into a stopped one.
+		if !s.Engine.Settled(r.ID, seen) {
 			continue
 		}
 		now := "unknown" // nobody can tell while the server does not answer

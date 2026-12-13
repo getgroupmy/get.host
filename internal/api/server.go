@@ -48,9 +48,9 @@ func (s *Server) Handler() http.Handler {
 
 	// auth
 	m.HandleFunc("GET /api/auth/state", s.authState)
-	m.HandleFunc("POST /api/auth/setup", s.setup)
-	m.HandleFunc("POST /api/auth/login", s.login)
-	m.HandleFunc("POST /api/auth/logout", s.logout)
+	m.HandleFunc("POST /api/auth/setup", ownPage(s.setup))
+	m.HandleFunc("POST /api/auth/login", ownPage(s.login))
+	m.HandleFunc("POST /api/auth/logout", ownPage(s.logout))
 
 	// webhooks (authenticated by per-app secret)
 	m.HandleFunc("POST /webhooks/github/{uuid}", s.githubWebhook)
@@ -196,6 +196,20 @@ func (s *Server) currentUser(r *http.Request) (*store.User, bool, error) {
 	}
 	u, err := s.Store.SessionUser(hashToken(c.Value))
 	return u, false, err
+}
+
+// ownPage guards the requests that work without a session: creating the first account, signing in
+// and out. They carry the header of the dashboard like every other request that changes something.
+// A page on another site cannot add it, so it can neither set up a fresh instance with a password
+// of its choosing nor sign a visitor in or out.
+func ownPage(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-GetHost") != "1" {
+			writeErr(w, 403, "missing X-GetHost header")
+			return
+		}
+		h(w, r)
+	}
 }
 
 func (s *Server) auth(h func(http.ResponseWriter, *http.Request, *store.User), adminOnly bool) http.HandlerFunc {
