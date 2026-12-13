@@ -268,8 +268,10 @@ var (
 )
 
 // settleDatabase makes sure a database runs again after the replacement of its container was cut
-// off: a stopped container is started, a missing one is deployed again. The data volume is never
-// touched.
+// off. If the new container had proven itself, the previous one — set aside until then — is
+// removed. If it had not, it goes and the previous one is put back. A stopped container is started,
+// and a database that has no container at all (its first one was being created) is deployed again.
+// The data volume is never touched.
 func (e *Engine) settleDatabase(ctx context.Context, r *store.Resource, d *store.Deployment) error {
 	ex, _, err := e.ExecutorForResource(r)
 	if err != nil {
@@ -279,10 +281,21 @@ func (e *Engine) settleDatabase(ctx context.Context, r *store.Resource, d *store
 	defer cancel()
 	s := &settler{ctx: ctx, ex: ex, e: e, d: d}
 	name := docker.ContainerName(r.UUID)
+	verified := d.Phase == store.PhaseSwitched
+	if verified {
+		// only the tidying up was missing: nothing to watch
+		return e.settleAside(ctx, ex, r, true, s.say)
+	}
 	const gone = "gone"
 	state := fmt.Sprintf("docker info >/dev/null 2>&1 || exit 1; docker inspect -f '{{.State.Status}}' %s 2>/dev/null || echo %s", q(name), gone)
 	missing := time.Duration(0)
 	for waited := time.Duration(0); ; waited += undoStep {
+		// A container that is set aside means the new one never proved itself: it goes (also one
+		// that a command which outlived GET.host creates a moment from now), the previous one
+		// gets its name back and is started below.
+		if err := e.settleAside(ctx, ex, r, false, s.say); err != nil {
+			return err
+		}
 		out, err := ex.Output(ctx, state)
 		if err != nil {
 			return errors.New(firstLine(out, err))

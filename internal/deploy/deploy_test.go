@@ -100,6 +100,8 @@ func healthyDocker(uuid string) func(ctx context.Context, cmd string) (string, e
 			return "json-file\n", nil
 		case strings.HasPrefix(cmd, "docker image inspect -f '{{json .Config.Labels}}'"):
 			return "null\n", nil // an image without labels
+		case cmd == docker.ContainerExists(docker.ContainerName(uuid)), cmd == docker.ContainerRunning(docker.ContainerName(uuid)):
+			return "c0ffee\n", nil // the resource has a running container of its own name (a database)
 		}
 		return "", nil
 	}
@@ -710,8 +712,13 @@ func TestGeneratedDockerfile(t *testing.T) {
 	if !strings.Contains(df, "ARG VITE_API_URL\n") || strings.Contains(df, "bad key") {
 		t.Errorf("build variables not declared:\n%s", df)
 	}
-	if !strings.Contains(df, "COPY --from=build /app/dist /usr/share/nginx/html") {
+	if !strings.Contains(df, `COPY --from=build ["/app/dist", "/usr/share/nginx/html"]`) {
 		t.Errorf("publish dir:\n%s", df)
+	}
+	spaced := *cfg
+	spaced.PublishDir = "build output/web"
+	if df, _ := generatedDockerfile("static", &spaced, nil); !strings.Contains(df, `COPY --from=build ["/app/build output/web", "/usr/share/nginx/html"]`) {
+		t.Errorf("a publish directory with a space in its name:\n%s", df)
 	}
 	if strings.Join(ignore, ",") != ".git,node_modules" {
 		t.Errorf("ignore: %v", ignore)
@@ -1493,8 +1500,14 @@ func (f *fixture) databaseStarted() bool {
 	return f.ex.ran("docker run -d --name " + q(docker.ContainerName(f.db.UUID)))
 }
 
-// A deployment that is cancelled while the running container is being stopped still starts the
-// new one: the cancellation must not leave the database down.
+// databaseBack tells whether the container that was set aside got its name back and was started.
+func (f *fixture) databaseBack() bool {
+	return f.ex.ran(docker.PutBack(f.db.UUID, true))
+}
+
+// A deployment that is cancelled while the running container is being stopped does not end there:
+// the cancellation must not leave the database down. Nothing new is started any more — the
+// container that was running runs again.
 func TestCancelDoesNotLeaveADatabaseStopped(t *testing.T) {
 	f := newFixture(t)
 	f.start()
@@ -1510,8 +1523,11 @@ func TestCancelDoesNotLeaveADatabaseStopped(t *testing.T) {
 	}
 	close(goOn)
 	f.waitStatus(d, "cancelled")
-	if !f.databaseStarted() {
+	if !f.databaseBack() {
 		t.Errorf("the database was stopped and never started again\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	if f.databaseStarted() {
+		t.Errorf("a new container was started for a cancelled deployment\n%s", strings.Join(f.ex.cmds, "\n"))
 	}
 }
 
@@ -1533,32 +1549,39 @@ func TestShutdownDoesNotLeaveADatabaseStopped(t *testing.T) {
 	if got := f.status(d); got != "cancelled" {
 		t.Errorf("status %q", got)
 	}
-	if !f.databaseStarted() {
+	if !f.databaseBack() {
 		t.Errorf("the database was stopped and never started again\n%s", strings.Join(f.ex.cmds, "\n"))
 	}
 }
 
-// A running container that cannot be removed keeps serving, and the deployment says why it failed.
+// A running container that cannot be stopped, or cannot be set aside, keeps serving, and the
+// deployment says why it failed.
 func TestDatabaseThatCannotBeReplacedKeepsRunning(t *testing.T) {
-	f := newFixture(t)
-	inner := f.ex.handle
-	f.ex.handle = func(ctx context.Context, cmd string) (string, error) {
-		if strings.Contains(cmd, "docker stop -t 60") {
-			return "", errors.New("exit status 1")
+	for _, step := range []string{"docker stop -t 60", "docker rename"} {
+		f := newFixture(t)
+		inner := f.ex.handle
+		name := q(docker.ContainerName(f.db.UUID))
+		f.ex.handle = func(ctx context.Context, cmd string) (string, error) {
+			if strings.HasPrefix(cmd, step+" "+name) {
+				return "", errors.New("exit status 1")
+			}
+			return inner(ctx, cmd)
 		}
-		return inner(ctx, cmd)
-	}
-	f.start()
-	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	f.waitStatus(d, "failed")
-	if f.databaseStarted() {
-		t.Error("a second container was started although the first one is still there")
-	}
-	if !f.ex.ran("docker start " + q(docker.ContainerName(f.db.UUID))) {
-		t.Errorf("the container that could not be removed was not started again\n%s", strings.Join(f.ex.cmds, "\n"))
-	}
-	if !strings.Contains(f.logs(d), "could not remove the running container") {
-		t.Errorf("log:\n%s", f.logs(d))
+		f.start()
+		d, _ := f.e.Enqueue(f.db, "manual", "", "")
+		f.waitStatus(d, "failed")
+		if f.databaseStarted() {
+			t.Errorf("%s fails: a second container was started although the first one is still there", step)
+		}
+		if !f.ex.ran("docker start " + name) {
+			t.Errorf("%s fails: the container was not started again\n%s", step, strings.Join(f.ex.cmds, "\n"))
+		}
+		if !strings.Contains(f.logs(d), "(it was started again)") {
+			t.Errorf("%s fails: log:\n%s", step, f.logs(d))
+		}
+		if f.ex.ran("docker rm ") {
+			t.Errorf("%s fails: a container was removed\n%s", step, strings.Join(f.ex.cmds, "\n"))
+		}
 	}
 }
 

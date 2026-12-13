@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getgroupmy/get.host/internal/executor"
 	"github.com/getgroupmy/get.host/internal/store"
 )
 
@@ -313,6 +314,28 @@ func TestServerUpdateKeepsWhatItDoesNotMention(t *testing.T) {
 	}
 	// and a new server still needs all of it
 	c.do("POST", "/api/servers", map[string]any{"name": "new"}).want(400)
+}
+
+// The connection to a server is shared by everything that runs there — a deployment, for one.
+// Giving the server another name or description must not cut it.
+func TestServerUpdateKeepsTheConnection(t *testing.T) {
+	h := newHarness(t)
+	c := h.signedIn(true)
+	uuid := c.remoteServer("vps", "203.0.113.10", 2222, "deploy")
+	stored, _ := h.st.ServerByUUID(uuid)
+	cfg := executor.SSHConfig{ID: stored.ID, Host: stored.Host, Port: stored.Port, User: stored.User, PrivateKey: []byte("a key")}
+	conn := executor.SSHFor(cfg) // nothing connects before a command is run
+	t.Cleanup(func() { executor.Forget(stored.ID) })
+
+	c.do("PUT", "/api/servers/"+uuid, map[string]any{"name": "vps-1", "description": "renamed"}).want(200)
+	if executor.SSHFor(cfg) != conn {
+		t.Error("the connection was dropped by an update that changed nothing about it")
+	}
+	// another address is another machine
+	c.do("PUT", "/api/servers/"+uuid, map[string]any{"name": "vps-1", "host": "203.0.113.11"}).want(200)
+	if executor.SSHFor(cfg) == conn {
+		t.Error("the connection to the old address was kept")
+	}
 }
 
 func TestAutoDeployCanBeSwitchedOffAtCreation(t *testing.T) {

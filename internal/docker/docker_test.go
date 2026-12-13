@@ -260,6 +260,26 @@ func TestComposeEnvFile(t *testing.T) {
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
+	// Compose takes a backslash before the closing quote for an escaped quote, and the value for
+	// unfinished. A value that ends in one is written without quotes where that changes nothing,
+	// and double-quoted with escapes otherwise.
+	for value, line := range map[string]string{
+		`C:\data\`:         `K=C:\data\`,
+		`\`:                `K=\`,
+		`trailing\\`:       `K=trailing\\`,
+		`a b\`:             `K="a b\\"`,
+		`cost $5\`:         `K="cost \$5\\"`,
+		`it's\`:            `K="it's\\"`,
+		`#x\`:              `K="#x\\"`,
+		`in\side`:          `K='in\side'`,
+		`C:\data\ `:        `K='C:\data\ '`,
+		"":                 `K=''`,
+		" lead and trail ": `K=' lead and trail '`,
+	} {
+		if got := ComposeEnvFile(map[string]string{"K": value}); got != line+"\n" {
+			t.Errorf("value %q: got %q, want %q", value, got, line+"\n")
+		}
+	}
 }
 
 func TestEnvFileMultiline(t *testing.T) {
@@ -862,5 +882,85 @@ func TestAppSourceAndBuildPackFit(t *testing.T) {
 	}
 	if c := base("image", "dockerfile"); c.BuildPack != "image" {
 		t.Errorf("build pack of an image application: %q", c.BuildPack)
+	}
+}
+
+// A PostgreSQL restore first empties the database: what was created after the backup may depend on
+// what the dump drops and creates again, and the restore would fail on it.
+func TestPostgresRestoreStartsFromAnEmptyDatabase(t *testing.T) {
+	cmd := RestoreCommand("abc", &DatabaseConfig{Engine: "postgresql"}, "/b/it's.sql.gz")
+	for _, want := range []string{
+		"set -o pipefail; { printf '%s\n' 'SET client_min_messages = warning;",
+		"DROP SCHEMA public CASCADE;",
+		`; gunzip -c '/b/it'\''s.sql.gz'; } | docker exec -i gh-abc sh -c `,
+		"psql -q -v ON_ERROR_STOP=1 -1 ", // one transaction: all of it, or nothing
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("%q missing in:\n%s", want, cmd)
+		}
+	}
+	// Run it with stand-ins: the database receives the preamble, then the dump, as one stream.
+	dir := t.TempDir()
+	received := filepath.Join(dir, "received.sql")
+	script := `docker() { cat > ` + q(received) + `; }; gunzip() { printf 'CREATE TABLE restored();\n'; }; ` + cmd
+	if out, err := exec.Command("/bin/bash", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got, err := os.ReadFile(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := postgresEmpty + "\nCREATE TABLE restored();\n"; string(got) != want {
+		t.Errorf("the database received:\n%s\nwant:\n%s", got, want)
+	}
+	// a dump that cannot be read fails the restore, whatever psql made of the rest
+	script = `docker() { cat >/dev/null; }; gunzip() { return 1; }; ` + cmd
+	if err := exec.Command("/bin/bash", "-c", script).Run(); err == nil {
+		t.Error("an unreadable backup must fail the restore")
+	}
+	// the other engines replace what they load themselves
+	for _, engine := range []string{"mysql", "mariadb", "mongodb"} {
+		if cmd := RestoreCommand("abc", &DatabaseConfig{Engine: engine}, "/b/x.gz"); !strings.HasPrefix(cmd, "set -o pipefail; gunzip -c '/b/x.gz' | docker exec -i gh-abc sh -c ") {
+			t.Errorf("%s: %s", engine, cmd)
+		}
+	}
+	for _, engine := range []string{"redis", "valkey"} {
+		if cmd := RestoreCommand("abc", &DatabaseConfig{Engine: engine}, "/b/x.gz"); cmd != "" {
+			t.Errorf("%s is restored offline: %s", engine, cmd)
+		}
+	}
+}
+
+// PutBack undoes the replacement of a database's container, whatever state it stopped in.
+func TestPutBack(t *testing.T) {
+	// a new container has the name: it goes, the previous one takes the name back and is started
+	calls, out, err := fakeDocker(t, `:`, PutBack("u1", true))
+	want := []string{"stop -t 60 gh-u1", "rm -f -v gh-u1", "rename gh-u1-old gh-u1", "start gh-u1"}
+	if err != nil || strings.Join(calls, "; ") != strings.Join(want, "; ") {
+		t.Errorf("calls %v, output %q, error %v", calls, out, err)
+	}
+	// nothing has the name (the new container was never created): that is no obstacle
+	calls, _, err = fakeDocker(t, `case "$*" in "stop "*|"rm "*) echo "No such container" >&2; return 1;; esac`, PutBack("u1", true))
+	if err != nil || !called(calls, "rename gh-u1-old gh-u1") || !called(calls, "start gh-u1") {
+		t.Errorf("without a new container: %v %v", calls, err)
+	}
+	// a container that had been stopped is not started
+	calls, _, err = fakeDocker(t, `:`, PutBack("u1", false))
+	if err != nil || called(calls, "start gh-u1") || !called(calls, "rename gh-u1-old gh-u1") {
+		t.Errorf("without a start: %v %v", calls, err)
+	}
+	// the name cannot be given back: the command fails, and nothing is started under it
+	calls, _, err = fakeDocker(t, `case "$*" in "rename "*) return 1;; esac`, PutBack("u1", true))
+	if err == nil || called(calls, "start gh-u1") {
+		t.Errorf("a failed rename: %v %v", calls, err)
+	}
+	if got := ContainerExists("gh-u1"); got != "docker ps -aq --filter 'name=^/gh-u1$'" {
+		t.Errorf("ContainerExists: %s", got)
+	}
+	if got := ContainerRunning("gh-u1"); got != "docker ps -q --filter 'name=^/gh-u1$'" {
+		t.Errorf("ContainerRunning: %s", got)
+	}
+	if AsideName("u1") != "gh-u1-old" {
+		t.Errorf("AsideName: %s", AsideName("u1"))
 	}
 }

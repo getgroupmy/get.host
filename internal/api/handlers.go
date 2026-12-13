@@ -561,17 +561,17 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, u *store.U
 		fail(w, err)
 		return
 	}
-	if !sv.IsLocal {
-		if sv.Host != oldHost || sv.Port != oldPort {
-			// another machine: the key pinned for the old address says nothing about this one
-			if err := s.Store.SetServerHostKey(sv.ID, ""); err != nil {
-				fail(w, err)
-				return
-			}
-			sv.HostKey = ""
+	if !sv.IsLocal && (sv.Host != oldHost || sv.Port != oldPort) {
+		// another machine: the key pinned for the old address says nothing about this one
+		if err := s.Store.SetServerHostKey(sv.ID, ""); err != nil {
+			fail(w, err)
+			return
 		}
-		executor.Forget(sv.ID) // reconnect with the new settings
+		sv.HostKey = ""
+		executor.Forget(sv.ID)
 	}
+	// Any other change leaves the connection alone — a deployment may be running over it. One with
+	// another user or key is opened when the server is used next (executor.SSHFor).
 	s.Store.Audit(u.Email, "update server", sv.Name)
 	writeJSON(w, 200, sv)
 }

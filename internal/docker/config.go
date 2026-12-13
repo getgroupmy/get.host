@@ -30,6 +30,10 @@ const (
 	LabelDeploy   = "host.get.deployment"
 	// LabelInit on an image asks for an init process as PID 1 (signal forwarding, zombie reaping).
 	LabelInit = "host.get.init"
+	// LabelPort on an image built by GET.host names the port the build serves on, where the build
+	// pack decides that and not the configuration (a static site: nginx on 80). A rollback to such
+	// an image has to route to that port whatever the configuration says by then.
+	LabelPort = "host.get.port"
 	// LabelRoute carries the instance's route key. The proxy reads the labels of a container only if
 	// it has this one with the right value (see StartProxy and RouteLabels).
 	LabelRoute = "host.get.route"

@@ -173,6 +173,10 @@ type composeWorld struct {
 	model string
 	image string
 	named map[string]string // labels of images that are on the server, by name
+
+	before string // restart counts of the project's containers before the deployment: "id|count" lines
+	states string // the containers after it: "id|service|/name|status|health|restarts|exit code" lines
+	health string // their health check configurations (JSON), one per line
 }
 
 func (f *fixture) composeService(cfg docker.ServiceConfig, w *composeWorld) *store.Resource {
@@ -203,12 +207,29 @@ func (f *fixture) composeService(cfg docker.ServiceConfig, w *composeWorld) *sto
 				}
 			}
 			return "", errors.New("exit status 1: No such image")
-		case strings.HasPrefix(cmd, "ids=$(docker ps -aq"):
-			return "web|/gh-x-web-1|running|healthy|0|0\n", nil
+		}
+		if out, ok := w.answer(cmd); ok {
+			return out, nil
 		}
 		return inner(ctx, cmd)
 	}
 	return r
+}
+
+// answer covers what a deployment asks about the containers of the compose project.
+func (w *composeWorld) answer(cmd string) (string, bool) {
+	if !strings.HasPrefix(cmd, "ids=$(docker ps -aq --filter label="+docker.ComposeProjectLabel+"=") {
+		return "", false
+	}
+	switch {
+	case strings.Contains(cmd, "'{{.Id}}|{{.RestartCount}}'"):
+		return w.before, true
+	case strings.Contains(cmd, "{{json .Config.Healthcheck}}"):
+		return w.health, true
+	case w.states != "":
+		return w.states, true
+	}
+	return "c1|web|/gh-x-web-1|running|healthy|0|0\n", true
 }
 
 const twoServices = `{"services":{"web":{"image":"example/web:1"},"db":{"image":"postgres:17"}}}`

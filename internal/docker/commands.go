@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +16,37 @@ import (
 var q = executor.Quote
 
 func ContainerName(uuid string) string { return "gh-" + uuid }
+
+// AsideName is the name a database's container carries while its replacement proves itself (see
+// PutBack). No other container of GET.host can have it: those of applications end in eight
+// characters of a deployment id.
+func AsideName(uuid string) string { return ContainerName(uuid) + "-old" }
+
+// ContainerExists prints the id of the container with exactly this name, and nothing when there is
+// none — unlike "docker inspect", whose failure does not tell a missing container from a Docker
+// that could not be asked.
+func ContainerExists(name string) string {
+	return "docker ps -aq --filter " + q("name=^/"+name+"$")
+}
+
+// ContainerRunning prints the id of the container of exactly this name if it is running (which, to
+// docker ps, includes one that is restarting or paused).
+func ContainerRunning(name string) string {
+	return "docker ps -q --filter " + q("name=^/"+name+"$")
+}
+
+// PutBack undoes the replacement of a database's container: whatever carries the database's name
+// now is stopped and removed, and the container that was set aside takes the name back. With start
+// it is started as well. Nothing happens to the data volume.
+func PutBack(uuid string, start bool) string {
+	name, aside := q(ContainerName(uuid)), q(AsideName(uuid))
+	// the container that goes may be a database at work: it gets the time to shut down cleanly
+	c := fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker rm -f -v %[1]s >/dev/null 2>&1; docker rename %[2]s %[1]s", name, aside)
+	if start {
+		c += " && docker start " + name + " >/dev/null"
+	}
+	return c
+}
 
 // logRotation keeps container logs from filling the disk. Only valid for the json-file and local
 // logging drivers (see SupportsLogRotation).
@@ -580,6 +612,42 @@ func BackupCommand(uuid string, c *DatabaseConfig, dest string) string {
 		PrivateDir(path.Dir(dest)), ContainerName(uuid), q(dump), q(part), q(part), q(dest))
 }
 
+// postgresEmpty is sent ahead of a PostgreSQL dump, inside the same transaction: it empties the
+// database, so that afterwards it holds what the backup holds and nothing else.
+//
+// The dump alone cannot do that. It drops only what it is about to create, and without CASCADE: a
+// table or view that was added after the backup and refers to a table of the backup makes the first
+// of those statements fail, and with it the whole restore — just when one is needed, after a
+// migration that went wrong. Every schema goes with what it contains (extensions kept in it
+// included: the dump creates them again); "public" comes back with the owner and the privileges it
+// had, which differ between PostgreSQL versions and are not part of a dump unless they were changed.
+const postgresEmpty = `SET client_min_messages = warning;
+DO $gethost$
+DECLARE
+  s text; own text; acl aclitem[]; a record;
+BEGIN
+  FOR s IN SELECT nspname FROM pg_catalog.pg_namespace
+           WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public')
+  LOOP
+    EXECUTE format('DROP SCHEMA %I CASCADE', s);
+  END LOOP;
+  SELECT pg_catalog.pg_get_userbyid(nspowner), nspacl INTO own, acl
+    FROM pg_catalog.pg_namespace WHERE nspname = 'public';
+  IF FOUND THEN
+    DROP SCHEMA public CASCADE;
+    EXECUTE format('CREATE SCHEMA public AUTHORIZATION %I', own);
+    COMMENT ON SCHEMA public IS 'standard public schema';
+    IF acl IS NOT NULL THEN
+      FOR a IN SELECT * FROM aclexplode(acl) LOOP
+        EXECUTE format('GRANT %s ON SCHEMA public TO %s%s', a.privilege_type,
+          CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_catalog.pg_get_userbyid(a.grantee)) END,
+          CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
+      END LOOP;
+    END IF;
+  END IF;
+END
+$gethost$;`
+
 // RestoreCommand loads a backup produced by BackupCommand into the running database.
 // It returns "" for Redis and Valkey, which are restored offline (see RedisRestoreCommand).
 func RestoreCommand(uuid string, c *DatabaseConfig, src string) string {
@@ -588,6 +656,8 @@ func RestoreCommand(uuid string, c *DatabaseConfig, src string) string {
 	case "postgresql":
 		// one transaction: a restore that fails half-way leaves the database as it was
 		load = `exec psql -q -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null`
+		return fmt.Sprintf("set -o pipefail; { printf '%%s\n' %s; gunzip -c %s; } | docker exec -i %s sh -c %s",
+			q(postgresEmpty), q(src), ContainerName(uuid), q(load))
 	case "mysql":
 		load = `exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD"`
 	case "mariadb":
@@ -658,8 +728,14 @@ func EnvFile(vars map[string]string) (content string, multiline map[string]strin
 	return b.String(), multiline
 }
 
-// ComposeEnvFile renders a dotenv file for docker compose --env-file. Compose reads single-quoted
-// values literally; values containing a single quote or a line break are double-quoted and escaped.
+// ComposeEnvFile renders a dotenv file for docker compose --env-file.
+//
+// Compose reads a single-quoted value as it stands, which is what is wanted — except that it takes a
+// backslash before the closing quote for an escaped quote, and the value for unfinished. A value that
+// ends in a backslash is therefore written bare where nothing in it means anything to compose (a
+// Windows path, say), and otherwise double-quoted with escapes, like a value with a single quote or a
+// line break. (Compose releases from before the middle of 2023 cannot read a quoted value that ends
+// in a backslash at all; the bare form is the one they do read.)
 func ComposeEnvFile(vars map[string]string) string {
 	keys := make([]string, 0, len(vars))
 	for k := range vars {
@@ -669,12 +745,19 @@ func ComposeEnvFile(vars map[string]string) string {
 	var b strings.Builder
 	for _, k := range keys {
 		v := strings.ReplaceAll(vars[k], "\r\n", "\n")
-		if !strings.ContainsAny(v, "'\r\n") {
+		switch {
+		case !strings.ContainsAny(v, "'\r\n") && !strings.HasSuffix(v, `\`):
 			b.WriteString(k + "='" + v + "'\n")
-			continue
+		case reBareEnvValue.MatchString(v):
+			b.WriteString(k + "=" + v + "\n")
+		default:
+			v = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "\n", `\n`, "\r", `\r`).Replace(v)
+			b.WriteString(k + `="` + v + "\"\n")
 		}
-		v = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "\n", `\n`, "\r", `\r`).Replace(v)
-		b.WriteString(k + `="` + v + "\"\n")
 	}
 	return b.String()
 }
+
+// reBareEnvValue matches values that compose reads unchanged without quotes: no blanks, quotes,
+// dollar signs or comment signs.
+var reBareEnvValue = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./\\-]+$`)

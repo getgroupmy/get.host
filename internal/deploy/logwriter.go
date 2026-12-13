@@ -72,24 +72,60 @@ var _ logSink = (*store.Store)(nil)
 func (w *logWriter) Redact(secret string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	add := func(part string) {
+		for _, s := range w.secrets {
+			if s == part {
+				return
+			}
+		}
+		w.secrets = append(w.secrets, part)
+	}
 	for _, part := range strings.Split(secret, "\n") {
 		part = strings.TrimSpace(part)
 		if len(part) < minSecretLen {
 			continue
 		}
-		dup := false
-		for _, s := range w.secrets {
-			if s == part {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			w.secrets = append(w.secrets, part)
+		add(part)
+		// A command line spells a value with a single quote differently (executor.Quote), and
+		// command lines are logged.
+		if quoted := strings.ReplaceAll(part, "'", `'\''`); quoted != part {
+			add(quoted)
 		}
 	}
 	// longest first: a secret that contains another one must be masked as a whole
 	sort.SliceStable(w.secrets, func(i, j int) bool { return len(w.secrets[i]) > len(w.secrets[j]) })
+}
+
+// cutPoint returns where an overlong line without a line break is cut: at about maxLineBytes, at a
+// character boundary, and not inside a secret — neither half would be recognised. The caller makes
+// sure that a secret beginning before that point is in the buffer as a whole. Call with w.mu held.
+func (w *logWriter) cutPoint() int {
+	cut := maxLineBytes
+	for cut > maxLineBytes-utf8.UTFMax && !utf8.RuneStart(w.partial[cut]) {
+		cut--
+	}
+	for round := 0; round < 8; round++ {
+		moved := false
+		for _, s := range w.secrets {
+			// every occurrence that fits into this window begins before the cut and ends after it
+			from, to := max(0, cut-len(s)+1), min(len(w.partial), cut+len(s)-1)
+			if from >= to {
+				continue
+			}
+			if i := bytes.Index(w.partial[from:to], []byte(s)); i >= 0 {
+				if from+i > 0 {
+					cut = from + i
+				} else {
+					cut = len(s) // a secret longer than a line: cut behind it
+				}
+				moved = true
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+	return cut
 }
 
 // mask must be called with w.mu held.
@@ -121,12 +157,14 @@ func (w *logWriter) Write(p []byte) (int, error) {
 		w.addLine(string(w.partial[:i]), false)
 		w.partial = w.partial[i+1:]
 	}
-	// a very long line without a newline (progress output): cut at a character boundary
-	for len(w.partial) > maxLineBytes {
-		cut := maxLineBytes
-		for cut > maxLineBytes-utf8.UTFMax && !utf8.RuneStart(w.partial[cut]) {
-			cut--
-		}
+	// A very long line without a newline (progress output) is stored in pieces — once enough of it
+	// is here to tell whether a secret lies where it would be cut.
+	longest := 0
+	if len(w.secrets) > 0 {
+		longest = len(w.secrets[0])
+	}
+	for len(w.partial) > maxLineBytes+longest {
+		cut := w.cutPoint()
 		w.addLine(string(w.partial[:cut]), false)
 		w.partial = w.partial[cut:]
 	}

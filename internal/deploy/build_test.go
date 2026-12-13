@@ -16,7 +16,10 @@ import (
 // file or directory of the repository.
 func (f *fixture) gitApp(cfg docker.AppConfig, leads map[string]string) *store.Resource {
 	f.t.Helper()
-	cfg.Source, cfg.GitURL = "git", "https://git.example.com/team/site.git"
+	cfg.Source = "git"
+	if cfg.GitURL == "" {
+		cfg.GitURL = "https://git.example.com/team/site.git"
+	}
 	cfg.Normalize()
 	raw, _ := json.Marshal(cfg)
 	p, err := f.st.Projects()

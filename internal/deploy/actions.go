@@ -48,6 +48,13 @@ func (e *Engine) Action(ctx context.Context, r *store.Resource, action string) (
 		}
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
+		if r.Kind == store.KindDatabase {
+			// The action finds its containers by label. A container that a replacement left set
+			// aside carries that label too, and two containers of one database must never run.
+			if err := e.settleAside(ctx, ex, r, e.swapVerified(r.ID, 0), func(string) {}); err != nil {
+				return err
+			}
+		}
 		out, err = ex.Output(ctx, cmd)
 		if strings.Contains(out, docker.NotDeployed) {
 			return ErrNotDeployed
@@ -642,7 +649,13 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 			return errors.New("the database container does not exist: deploy the database first")
 		}
 		if _, err := ex.Output(ctx, "docker stop -t 60 "+q(name)); err != nil {
-			return err
+			// Nothing was restored, so the database goes on as it was. Docker may still be
+			// stopping it although the command failed here: that is allowed to finish first, or
+			// the start would do nothing and the database would stay down.
+			c, cancelStart := cleanup()
+			defer cancelStart()
+			ex.Run(c, fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker start %[1]s >/dev/null", q(name)), nil)
+			return fmt.Errorf("could not stop the database for the restore (nothing was changed, and it was started again): %w", err)
 		}
 		out, err = ex.Output(ctx, docker.RedisRestoreCommand(r.UUID, image, src))
 		c, cancelStart := cleanup()

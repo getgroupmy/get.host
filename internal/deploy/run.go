@@ -165,6 +165,21 @@ func (r *run) application(ctx context.Context) error {
 				return err
 			}
 		}
+		// A static site is served by nginx on port 80 whatever port is configured, and the
+		// configuration is all a rollback has: the build says so itself (docker.LabelPort).
+		port := 0
+		if cfg.BuildPack == "static" {
+			port = 80
+		} else if labels, err := r.imageLabels(ctx, image); err == nil {
+			if p, err := strconv.Atoi(labels[docker.LabelPort]); err == nil && p > 0 && p < 65536 {
+				port = p
+			}
+		}
+		if port != 0 && port != cfg.Port {
+			r.log.Logf("This build serves on port %d (configured port %d ignored).", port, cfg.Port)
+			cfg.Port = port
+			runtimeEnv["PORT"] = strconv.Itoa(port)
+		}
 	case cfg.Source == "image":
 		image = cfg.Image
 		r.log.Logf("Pulling image %s", image)
@@ -211,12 +226,11 @@ func (r *run) application(ctx context.Context) error {
 			cfg.Port = 80
 			runtimeEnv["PORT"] = "80"
 		}
-		tag := sha
-		if len(tag) > 12 {
-			tag = tag[:12]
-		}
-		if tag == "" {
-			tag = r.d.UUID
+		// One tag per build, not per commit: the same commit built again with other settings (or
+		// other base images) is another image, and a rollback has to find the one it means.
+		tag := r.d.UUID[:8]
+		if len(sha) >= 12 {
+			tag = sha[:12] + "-" + tag
 		}
 		image = fmt.Sprintf("%s:%s", docker.ContainerName(r.r.UUID), tag)
 		if err := r.build(ctx, pack, cfg, src, ctxDir, image, buildEnv); err != nil {
@@ -325,8 +339,16 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 		return "", err
 	}
 	git := a.env + "git" + a.opts
-	// the bare name lets git find a branch or, failing that, a tag of that name
-	fetchBranch := fmt.Sprintf("%s fetch --no-tags --force --depth %%d -- %s %s", git, q(a.clean), q(cfg.Branch))
+	// A branch is asked for by its full name: given the bare name, git looks for a tag of that name
+	// first. What is no branch (a tag, for one) is found by the bare name after that, and the
+	// message of that second attempt is the one worth reading.
+	fetchBranch := func(depth int) string {
+		fetch := fmt.Sprintf("%s fetch --no-tags --force --depth %d -- %s ", git, depth, q(a.clean))
+		if strings.HasPrefix(cfg.Branch, "refs/") {
+			return fetch + q(cfg.Branch)
+		}
+		return "{ " + fetch + q("refs/heads/"+cfg.Branch) + " 2>/dev/null || " + fetch + q(cfg.Branch) + "; }"
+	}
 	steps := []string{
 		"mkdir -p " + q(dir),
 		"cd " + q(dir),
@@ -336,12 +358,12 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 	}
 	if commit == "" {
 		r.log.Logf("Fetching %s (branch %s)", a.clean, cfg.Branch)
-		steps = append(steps, fmt.Sprintf(fetchBranch, 1), "git checkout -q -f --detach FETCH_HEAD")
+		steps = append(steps, fetchBranch(1), "git checkout -q -f --detach FETCH_HEAD")
 	} else {
 		r.log.Logf("Fetching %s (commit %s)", a.clean, commit)
 		// Not every server hands out a single commit by id: fall back to recent history of the branch.
 		steps = append(steps, fmt.Sprintf("{ %s fetch --no-tags --force --depth 1 -- %s %s 2>/dev/null || %s; }",
-			git, q(a.clean), commit, fmt.Sprintf(fetchBranch, 200)),
+			git, q(a.clean), commit, fetchBranch(200)),
 			"git checkout -q -f --detach "+commit)
 	}
 	steps = append(steps,
@@ -404,6 +426,9 @@ func (r *run) build(ctx context.Context, pack string, cfg *docker.AppConfig, src
 		buildArgs += " --build-arg " + q(k+"="+buildEnv[k])
 	}
 	labels := fmt.Sprintf(" --label %s --label %s", q(docker.LabelManaged+"=true"), q(docker.LabelResource+"="+r.r.UUID))
+	if pack == "static" {
+		labels += " --label " + q(docker.LabelPort+"=80") // see the rollback in application
+	}
 	r.log.Logf("Building image %s with %s", image, pack)
 	switch pack {
 	case "dockerfile":
@@ -515,9 +540,9 @@ RUN %s
 %sRUN %s
 
 FROM nginx:alpine
-COPY --from=build /app/%s /usr/share/nginx/html
+COPY --from=build [%s, "/usr/share/nginx/html"]
 RUN printf 'server {\n listen 80;\n root /usr/share/nginx/html;\n location / { try_files $uri $uri/ /index.html; }\n}\n' > /etc/nginx/conf.d/default.conf
-`, args, install, nodeEnv, cfg.BuildCommand, strings.Trim(cfg.PublishDir, "/")), ignore
+`, args, install, nodeEnv, cfg.BuildCommand, jsonString("/app/"+strings.Trim(cfg.PublishDir, "/"))), ignore // the JSON form: the name may hold spaces
 	}
 	ignore = append(ignore, "node_modules")
 	start := strings.TrimSpace(cfg.StartCommand)
@@ -622,23 +647,23 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 	envContent, multiline := docker.EnvFile(env)
 	envPath := path.Join(appDir, r.d.UUID+".env")
 	secretFiles := []string{envPath}
+	defer func() { // the container has its environment by then; do not leave copies on disk
+		c, cancel := cleanup()
+		defer cancel()
+		r.ex.Run(c, "rm -f "+strings.Join(quoteAll(secretFiles), " "), nil)
+	}()
 	if err := r.ex.WriteFile(ctx, envPath, []byte(envContent), 0o600); err != nil {
 		return err
 	}
 	valueFiles := map[string]string{}
 	for i, k := range sortedKeys(multiline) {
 		p := path.Join(appDir, fmt.Sprintf("%s.value%d", r.d.UUID, i))
+		secretFiles = append(secretFiles, p)
 		if err := r.ex.WriteFile(ctx, p, []byte(multiline[k]), 0o600); err != nil {
 			return err
 		}
 		valueFiles[k] = p
-		secretFiles = append(secretFiles, p)
 	}
-	defer func() { // the container has its environment now; do not leave copies on disk
-		c, cancel := cleanup()
-		defer cancel()
-		r.ex.Run(c, "rm -f "+strings.Join(quoteAll(secretFiles), " "), nil)
-	}()
 
 	vols := make([]string, 0, len(cfg.Volumes))
 	for _, v := range cfg.Volumes {
@@ -670,8 +695,12 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 			r.log.Logf("Stopping the previous container first (host ports or volumes cannot be shared; expect a short interruption).")
 		}
 		if err := r.quiet(ctx, "docker stop -t 30 "+strings.Join(runningIDs, " ")+" >/dev/null", r.log); err != nil {
+			// The stop goes on in Docker although its command was cut off here (a cancelled
+			// deployment, a lost connection), and a start that arrives while the container is
+			// still on its way down does nothing: it would stay down. Let the stop finish first.
 			bringBack, cancel := cleanup()
-			r.ex.Run(bringBack, "docker start "+strings.Join(runningIDs, " ")+" >/dev/null", r.log)
+			ids := strings.Join(runningIDs, " ")
+			r.ex.Run(bringBack, fmt.Sprintf("docker stop -t 30 %s >/dev/null 2>&1; docker start %s >/dev/null", ids, ids), r.log)
 			cancel()
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -819,6 +848,7 @@ func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
 
 const (
 	startupWait   = 5 * time.Minute // for containers whose own health check is still "starting"
+	maxStartup    = time.Hour       // however much time a health check allows itself
 	stablePolls   = 5               // consecutive good polls before a container without health check counts as up
 	maxRestarts   = 3
 	probeAttempts = 30
@@ -863,7 +893,8 @@ func (s containerState) verdict() (up bool, failure string) {
 // waitRunning waits until a container is up: healthy by its own health check, or running without
 // restarts for a while when it has none.
 func (r *run) waitRunning(ctx context.Context, container string) error {
-	deadline := time.Now().Add(startupWait)
+	budget := r.startupBudget(ctx, q(container))
+	deadline := time.Now().Add(budget)
 	stable, lastRestarts := 0, 0
 	for {
 		out, err := r.ex.Output(ctx, "docker inspect -f "+inspectState+" "+q(container))
@@ -890,12 +921,56 @@ func (r *run) waitRunning(ctx context.Context, container string) error {
 			stable = 0
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the container did not become ready within %v", startupWait)
+			return fmt.Errorf("the container did not become ready within %v", budget)
 		}
 		if err := sleep(ctx, pollEvery); err != nil {
 			return err
 		}
 	}
+}
+
+// startupBudget returns how long the given containers (quoted names or ids) may take to come up:
+// startupWait, or longer when one of them has a health check that allows itself more — a start
+// period of ten minutes, say. Docker decides about such a container itself, healthy or unhealthy,
+// within the time its check describes, so waiting that long does not hang.
+func (r *run) startupBudget(ctx context.Context, containers string) time.Duration {
+	budget := startupWait
+	out, err := r.ex.Output(ctx, "docker inspect -f '{{json .Config.Healthcheck}}' "+containers)
+	if err != nil {
+		return budget
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if d := healthBudget(line); d > budget {
+			budget = d
+		}
+	}
+	return min(budget, maxStartup)
+}
+
+// healthBudget returns the time after which Docker has decided about a container with the given
+// health check (the JSON of its configuration); 0 without one.
+func healthBudget(raw string) time.Duration {
+	var hc struct {
+		Test                           []string
+		Interval, Timeout, StartPeriod time.Duration
+		Retries                        int
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &hc) != nil || len(hc.Test) == 0 || hc.Test[0] == "NONE" {
+		return 0
+	}
+	if hc.Interval <= 0 { // what is not set has Docker's defaults
+		hc.Interval = 30 * time.Second
+	}
+	if hc.Timeout <= 0 {
+		hc.Timeout = 30 * time.Second
+	}
+	if hc.Retries <= 0 {
+		hc.Retries = 3
+	}
+	if hc.StartPeriod < 0 {
+		hc.StartPeriod = 0
+	}
+	return hc.StartPeriod + time.Duration(hc.Retries+1)*(hc.Interval+hc.Timeout) + time.Minute
 }
 
 func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.AppConfig) error {
@@ -941,23 +1016,32 @@ func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.App
 	return fmt.Errorf("health check failed: %s did not answer with a success status on port %d", cfg.HealthPath, cfg.Port)
 }
 
-// pruneImages keeps the newest builds of an application for rollbacks and removes older ones.
+// pruneImages keeps the builds of the newest successful deployments for rollbacks and removes the
+// others. It goes by the deployments, not by the age of the images: a build that came out of the
+// cache is as old as the first build of that commit, and may still be the newest deployment.
 func (r *run) pruneImages(ctx context.Context, cfg *docker.AppConfig, current string) {
 	if cfg.Source == "image" {
 		return
 	}
-	// newest first
+	deps, err := r.e.Store.Deployments(r.r.ID, 200) // newest first
+	if err != nil {
+		return // without them nothing is known about what a rollback may need
+	}
+	keep := map[string]bool{current: true}
+	for _, d := range deps {
+		if len(keep) >= cfg.KeepImages {
+			break
+		}
+		if d.Status == "success" && d.Image != "" {
+			keep[d.Image] = true
+		}
+	}
 	out, err := r.ex.Output(ctx, "docker images --format '{{.Repository}}:{{.Tag}}' --filter reference="+q(docker.ContainerName(r.r.UUID)))
 	if err != nil {
 		return
 	}
-	kept := 0
 	for _, img := range strings.Fields(out) {
-		if strings.HasSuffix(img, ":<none>") {
-			continue
-		}
-		if img == current || kept < cfg.KeepImages {
-			kept++
+		if strings.HasSuffix(img, ":<none>") || keep[img] {
 			continue
 		}
 		r.ex.Run(ctx, "docker rmi "+q(img)+" >/dev/null 2>&1", nil)
@@ -1137,6 +1221,45 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		}
 		return nil
 	}
+	// An application that ran as a single container until now (its build pack was changed to
+	// compose) still has that container, and it still answers for the domains. It is removed once
+	// the services are up; if they do not come up, they are stopped and it keeps answering.
+	ofApp := fmt.Sprintf("--filter label=%s=%s --filter label=%s", docker.LabelResource, r.r.UUID, docker.LabelDeploy)
+	plain, _ := r.ex.Output(ctx, "docker ps -aq "+ofApp)
+	previous := strings.Join(strings.Fields(plain), " ")
+	var previousRunning []string
+	if previous != "" {
+		out, _ := r.ex.Output(ctx, "docker ps -q "+ofApp)
+		previousRunning = strings.Fields(out)
+		r.log.Logf("This application ran as a single container until now: that container is removed once the services are up.")
+	}
+	// As in rollout: two versions that answer to the live name on different ports cannot run side by side.
+	stopFirst := false
+	if routed && len(previousRunning) > 0 {
+		if old := routedPort(ctx, r.ex, previousRunning); old != 0 && old != c.port {
+			stopFirst = true
+		}
+	}
+	keepPrevious := func() {
+		if len(previousRunning) == 0 {
+			return // nothing answered before: the project stays as it is, as after any failed start
+		}
+		cl, cancel := cleanup()
+		defer cancel()
+		r.log.Logf("Stopping the services again: the application's previous container keeps answering.")
+		r.ex.Run(cl, fmt.Sprintf(`ids=$(docker ps -q --filter label=%s=%s); [ -z "$ids" ] || docker stop -t 15 $ids >/dev/null`,
+			docker.ComposeProjectLabel, project), r.log)
+		if stopFirst {
+			ids := strings.Join(previousRunning, " ")
+			r.ex.Run(cl, fmt.Sprintf("docker stop -t 30 %s >/dev/null 2>&1; docker start %s >/dev/null", ids, ids), r.log)
+		}
+		if ctx.Err() == nil {
+			r.log.Logf("If the services need a host port or a volume that container holds, stop the application and deploy again.")
+		}
+	}
+	// Docker counts the restarts of a container for as long as nobody starts it by hand: a service
+	// that crashed a few times last month and has run since must not be taken for one that crashes now.
+	restartsBefore := r.composeRestarts(ctx, project)
 	r.log.Logf("Creating containers")
 	if err := r.sh(ctx, files.Command(create)); err != nil {
 		return err
@@ -1167,19 +1290,43 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	if err := attach(); err != nil {
 		return err
 	}
+	if stopFirst {
+		r.log.Logf("The port changed: stopping the application's previous container first (expect a short interruption).")
+		ids := strings.Join(previousRunning, " ")
+		if err := r.quiet(ctx, "docker stop -t 30 "+ids+" >/dev/null", r.log); err != nil {
+			cl, cancel := cleanup() // see rollout: the stop is allowed to finish before the start
+			r.ex.Run(cl, fmt.Sprintf("docker stop -t 30 %s >/dev/null 2>&1; docker start %s >/dev/null", ids, ids), r.log)
+			cancel()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("could not stop the application's previous container: %w", err)
+		}
+	}
 	r.log.Logf("Starting services")
 	// --pull never: the images are the ones that were just looked at
 	if err := r.sh(ctx, files.Command("up -d --remove-orphans --pull never")); err != nil {
+		keepPrevious()
 		return err
 	}
 	if err := attach(); err != nil { // a container that compose replaced while starting the project
+		keepPrevious()
 		return err
 	}
-	err = r.waitCompose(ctx, project)
+	err = r.waitCompose(ctx, project, restartsBefore)
 	r.quiet(ctx, fmt.Sprintf(`docker ps -a --filter label=%s=%s --format 'table {{.Label "%s"}}\t{{.State}}\t{{.Status}}'`,
 		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel), r.log)
 	if err != nil {
+		keepPrevious()
 		return err
+	}
+	if previous != "" {
+		// The services are up and answer for the domains: the single container has been replaced.
+		// As in rollout, this is finished even if the deployment is cancelled right now.
+		r.log.Logf("Removing the application's previous container")
+		c, cancel := cleanup()
+		r.ex.Run(c, fmt.Sprintf("docker stop -t 15 %s >/dev/null 2>&1; docker rm -f -v %s >/dev/null", previous, previous), r.log)
+		cancel()
 	}
 	for _, d := range c.domains {
 		r.log.Logf("Live at %s", d)
@@ -1187,13 +1334,38 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	return nil
 }
 
+// composeRestarts returns how often Docker has restarted each container of a compose project so far,
+// by container id.
+func (r *run) composeRestarts(ctx context.Context, project string) map[string]int {
+	counts := map[string]int{}
+	out, err := r.ex.Output(ctx, fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || docker inspect -f '{{.Id}}|{{.RestartCount}}' $ids`,
+		docker.ComposeProjectLabel, project))
+	if err != nil {
+		return counts
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if id, n, ok := strings.Cut(strings.TrimSpace(line), "|"); ok {
+			counts[id], _ = strconv.Atoi(n)
+		}
+	}
+	return counts
+}
+
 // waitCompose waits until every container of a compose project is up. Containers that finished
-// with exit code 0 (migrations, one-off setup jobs) count as done.
-func (r *run) waitCompose(ctx context.Context, project string) error {
+// with exit code 0 (migrations, one-off setup jobs) count as done. restartsBefore holds the restart
+// counts from before the deployment (see composeRestarts): only restarts since then are crashes now.
+func (r *run) waitCompose(ctx context.Context, project string, restartsBefore map[string]int) error {
 	r.log.Logf("Waiting for the services to come up…")
-	list := fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || docker inspect -f '{{index .Config.Labels "%s"}}|{{.Name}}|'%s $ids`,
-		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel, inspectState)
-	deadline := time.Now().Add(startupWait)
+	ids := fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || `, docker.ComposeProjectLabel, project)
+	list := ids + fmt.Sprintf(`docker inspect -f '{{.Id}}|{{index .Config.Labels "%s"}}|{{.Name}}|'%s $ids`, docker.ComposeServiceLabel, inspectState)
+	budget := startupWait
+	if out, err := r.ex.Output(ctx, ids+`docker inspect -f '{{json .Config.Healthcheck}}' $ids`); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			budget = max(budget, healthBudget(line))
+		}
+		budget = min(budget, maxStartup)
+	}
+	deadline := time.Now().Add(budget)
 	stable := 0
 	lastRestarts := -1
 	for {
@@ -1203,14 +1375,18 @@ func (r *run) waitCompose(ctx context.Context, project string) error {
 		}
 		allUp, restarts, lines := true, 0, 0
 		for _, line := range strings.Split(out, "\n") {
-			p := strings.SplitN(strings.TrimSpace(line), "|", 3)
-			if len(p) != 3 {
+			p := strings.SplitN(strings.TrimSpace(line), "|", 4)
+			if len(p) != 4 {
 				continue
 			}
 			lines++
-			st, ok := parseState(p[2])
+			st, ok := parseState(p[3])
 			if !ok {
 				continue
+			}
+			// a count below the earlier one was reset: the container was started anew
+			if before, known := restartsBefore[p[0]]; known && st.Restarts >= before {
+				st.Restarts -= before
 			}
 			restarts += st.Restarts
 			if st.Status == "exited" && st.ExitCode == 0 {
@@ -1218,12 +1394,12 @@ func (r *run) waitCompose(ctx context.Context, project string) error {
 			}
 			up, failure := st.verdict()
 			if failure != "" {
-				name := strings.TrimPrefix(p[1], "/")
-				r.log.Logf("Service %s failed — its last log lines:", p[0])
+				name := strings.TrimPrefix(p[2], "/")
+				r.log.Logf("Service %s failed — its last log lines:", p[1])
 				c, cancel := cleanup()
 				r.ex.Run(c, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
 				cancel()
-				return fmt.Errorf("service %s: %s", p[0], failure)
+				return fmt.Errorf("service %s: %s", p[1], failure)
 			}
 			if !up || st.Health == "starting" {
 				allUp = false
@@ -1244,7 +1420,7 @@ func (r *run) waitCompose(ctx context.Context, project string) error {
 			stable = 0
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the services did not come up within %v", startupWait)
+			return fmt.Errorf("the services did not come up within %v", budget)
 		}
 		if err := sleep(ctx, pollEvery); err != nil {
 			return err
@@ -1335,45 +1511,120 @@ func (r *run) database(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	replacing := r.quiet(ctx, "docker inspect "+q(name)+" >/dev/null 2>&1", nil) == nil
+	// What an earlier replacement left half-way is settled before anything else (see dbswap.go).
+	if err := r.e.settleAside(ctx, r.ex, r.r, r.e.swapVerified(r.r.ID, r.d.ID), func(line string) { r.log.Logf("Before the start: %s.", line) }); err != nil {
+		return err
+	}
+	replacing, err := containerExists(ctx, r.ex, name)
+	if err != nil {
+		return err // nothing was touched
+	}
+	// A container that was stopped (by its user, or because it failed) is replaced like a running
+	// one, but a deployment that fails leaves it stopped: it puts back what was there.
+	wasRunning := false
+	if replacing {
+		out, err := r.ex.Output(ctx, docker.ContainerRunning(name))
+		if err != nil {
+			return fmt.Errorf("could not ask Docker about container %s: %s", name, firstLine(out, err))
+		}
+		wasRunning = strings.TrimSpace(out) != ""
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// From stopping the running container to starting the new one nothing interrupts: neither a
-	// cancelled deployment nor a GET.host that is shutting down may leave the database stopped.
-	// Should GET.host die in between, its next start brings the database back (see
-	// Engine.settleDatabase).
+	// From stopping the running container to the moment a container of the database runs again
+	// nothing interrupts: neither a cancelled deployment nor a GET.host that is shutting down may
+	// leave the database stopped. Should GET.host die in between, its next start puts things right
+	// (see Engine.settleDatabase).
 	if err := r.e.Store.SetDeploymentPhase(r.d.ID, store.PhaseRollout); err != nil {
 		return fmt.Errorf("could not record the progress of the deployment: %w", err)
 	}
-	swap, cancelSwap := cleanup()
-	defer cancelSwap()
+	// uninterrupted runs one step of the replacement to its end, whatever happens to the deployment.
+	uninterrupted := func(c string, out io.Writer) error {
+		step, cancel := cleanup()
+		defer cancel()
+		return r.ex.Run(step, c, out)
+	}
+	// putBack removes the new container and gives the previous one its name back — running again,
+	// if it was running.
+	again := "the previous container runs again"
+	if !wasRunning {
+		again = "the previous container is back in its place (stopped, as it was)"
+	}
+	putBack := func() error {
+		r.log.Logf("Putting the previous container back.")
+		if err := uninterrupted(docker.PutBack(r.r.UUID, wasRunning), r.log); err != nil {
+			r.log.Logf("WARNING: the previous container could not be put back (%v). It is kept as %s: deploy again, or start the database, to have that done.", err, docker.AsideName(r.r.UUID))
+			return err
+		}
+		return nil
+	}
 	if replacing {
-		r.log.Logf("Stopping the running %s container (the data volume is kept)", cfg.Engine)
-		if err := r.quiet(swap, fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker rm -f -v %[1]s >/dev/null", q(name)), r.log); err != nil {
-			r.ex.Run(swap, "docker start "+q(name)+" >/dev/null 2>&1", nil) // still there: it keeps serving
-			return fmt.Errorf("could not remove the running container: %w", err)
+		if wasRunning {
+			r.log.Logf("Stopping the running %s container. It is kept until the new one accepts connections; the data volume stays as it is.", cfg.Engine)
+		} else {
+			r.log.Logf("Setting the stopped %s container aside. It is kept until the new one accepts connections; the data volume stays as it is.", cfg.Engine)
+		}
+		// startAgain undoes a stop. The stop may be at work on the server although its command
+		// failed here, and a start that arrives before the container is down does nothing: the
+		// stop is allowed to finish first.
+		startAgain := func() string {
+			if !wasRunning {
+				return "nothing was changed"
+			}
+			uninterrupted(fmt.Sprintf("docker stop -t 60 %[1]s >/dev/null 2>&1; docker start %[1]s >/dev/null 2>&1", q(name)), nil)
+			return "it was started again"
+		}
+		if err := uninterrupted("docker stop -t 60 "+q(name)+" >/dev/null", r.log); err != nil {
+			return fmt.Errorf("could not stop the running container (%s): %w", startAgain(), err)
+		}
+		if err := uninterrupted("docker rename "+q(name)+" "+q(docker.AsideName(r.r.UUID)), r.log); err != nil {
+			return fmt.Errorf("could not set the previous container aside (%s): %w", startAgain(), err)
+		}
+		if err := ctx.Err(); err != nil {
+			putBack() // cancelled meanwhile: nothing new is started
+			return err
 		}
 	}
 	r.log.Logf("Starting %s container", cfg.Engine)
-	if err := r.sh(swap, cmd); err != nil {
-		c, cancel := cleanup()
-		r.ex.Run(c, "docker rm -f -v "+q(name)+" >/dev/null 2>&1", nil) // a container that was created but could not start
-		cancel()
-		return fmt.Errorf("the database container could not be started (the data volume is untouched; fix the settings and deploy again): %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err // cancelled meanwhile: the database runs, with the new settings
+	r.log.Cmd(cmd)
+	if err := uninterrupted(cmd, r.log); err != nil {
+		if replacing {
+			if putBack() == nil {
+				return fmt.Errorf("the database container could not be started with these settings, so %s: %w", again, err)
+			}
+			return fmt.Errorf("the database container could not be started: %w", err)
+		}
+		uninterrupted("docker rm -f -v "+q(name)+" >/dev/null 2>&1", nil) // created, but it could not start
+		return fmt.Errorf("the database container could not be started (fix the settings and deploy again): %w", err)
 	}
 	r.log.Logf("Waiting for the database to accept connections…")
 	if err := r.waitRunning(ctx, name); err != nil {
 		if ctx.Err() == nil {
 			r.log.Logf("The database did not become ready — its last log lines:")
-			c, cancel := cleanup()
-			r.ex.Run(c, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
-			cancel()
+			uninterrupted("docker logs --tail 40 "+q(name)+" 2>&1", r.log)
+		}
+		if !replacing {
+			return err // the first container of this database: it stays, for its log
+		}
+		back := putBack()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if back == nil {
+			return fmt.Errorf("%w — %s", err, again)
 		}
 		return err
+	}
+	// The new container serves the database: the deployment has succeeded, and what follows is
+	// tidying up. A start after a crash finishes that instead of undoing the deployment.
+	if err := r.e.Store.SetDeploymentPhase(r.d.ID, store.PhaseSwitched); err != nil {
+		log.Printf("deployment %s: could not record that the new container took over: %v", r.d.UUID, err)
+	}
+	if replacing {
+		if err := uninterrupted("docker rm -f -v "+q(docker.AsideName(r.r.UUID))+" >/dev/null", r.log); err != nil {
+			r.log.Logf("WARNING: the previous container (%s) could not be removed: %v. It is stopped and will be removed with the next deployment.", docker.AsideName(r.r.UUID), err)
+		}
 	}
 	r.log.Logf("Database is ready.")
 	return nil
