@@ -172,7 +172,15 @@ own, so run the script as root there:
 sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py
 ```
 
-The CI runs this script after every change.
+With `--restart-docker` and the command that restarts your Docker, the script also restarts Docker once
+everything runs and checks that all of it comes back by itself, as it has to after a restart of the machine.
+That interrupts every container on the machine for a moment:
+
+```bash
+GETHOST_EMAIL=you@example.com GETHOST_PASSWORD='your password' python3 scripts/smoke-test.py --restart-docker 'colima stop && colima start'
+```
+
+The CI runs this script after every change: on Linux with systemd, and on a Mac with Colima.
 
 ## Adding a remote server
 

@@ -7,6 +7,9 @@ link that leads out of the repository), a PostgreSQL database with a backup and 
 compose service. Everything it creates lives in a project named "gethost-smoke-test" and is removed
 again at the end.
 
+With --restart-docker it also restarts Docker once everything runs, with the command it is given, and
+checks that all of it comes back by itself, as it has to after a restart of the machine.
+
     GETHOST_EMAIL=you@example.com GETHOST_PASSWORD=... python3 scripts/smoke-test.py
     GETHOST_TOKEN=gh_... python3 scripts/smoke-test.py --url http://192.168.1.20:8000
 
@@ -121,6 +124,8 @@ class Run:
         self.server = None
         self.docker = shutil.which("docker") if self.local else None
         self.workdir = ""
+        self.up = []  # (name, uuid, address, what its answer contains) of what answers at an address
+        self.db = ""  # the database, once it holds the table
 
     # ---------------- helpers ----------------
 
@@ -177,6 +182,9 @@ class Run:
                 break
             time.sleep(1)
         return s
+
+    def sql(self, db_uuid, statement):
+        return run([self.docker, "exec", "gh-" + db_uuid, "sh", "-c", 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "$1"', "sh", statement])
 
     def containers(self, res_uuid):
         code, out = run([self.docker, "ps", "-a", "--filter", "label=host.get.resource=" + res_uuid, "--format", "{{.Names}}"])
@@ -295,7 +303,8 @@ class Run:
         self.api.ok("POST", "/api/resources/%s/start" % app["uuid"])
         check("and started again", self.status(app["uuid"], ("running",)) == "running")
         status, body = self.fetch(url, expect="Hostname:")
-        check("it answers again", status == 200, (status, body[:300]))
+        if check("it answers again", status == 200, (status, body[:300])):
+            self.up.append(("hello", app["uuid"], url, "Hostname:"))
 
     def git_app(self):
         say("== An application built from a git repository")
@@ -361,7 +370,8 @@ class Run:
         _, status, log = self.deploy(app["uuid"])
         check("a Dockerfile that links out of the repository is refused", status == "failed" and "leads out of the repository" in log, tail(log, 15))
         status, body = self.fetch(url, expect="first version", tries=5)
-        check("and what was running keeps answering", status == 200 and "first version" in body, (status, body[:300]))
+        if check("and what was running keeps answering", status == 200 and "first version" in body, (status, body[:300])):
+            self.up.append(("site", app["uuid"], url, "first version"))
 
     def database(self):
         say("== A PostgreSQL database")
@@ -374,7 +384,7 @@ class Run:
             return
 
         def sql(statement):
-            return run([self.docker, "exec", "gh-" + uuid, "sh", "-c", 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "$1"', "sh", statement])
+            return self.sql(uuid, statement)
 
         if self.docker:
             code, out = sql("create table smoke (v text); insert into smoke values ('before the backup');")
@@ -412,7 +422,8 @@ class Run:
                 if code == 0:
                     break
                 time.sleep(1)
-            check("the restore brought back what was there at the backup", out == "before the backup", out)
+            if check("the restore brought back what was there at the backup", out == "before the backup", out):
+                self.db = uuid
 
     def service(self):
         say("== A compose service")
@@ -430,7 +441,67 @@ class Run:
         if not check("it deploys", status == "success", tail(log, 40)):
             return
         status, body = self.fetch(url, expect="Name: hello from compose")
-        check("it answers at its address, with the variable it was given", status == 200 and "Name: hello from compose" in body, (status, body[:400]))
+        if check("it answers at its address, with the variable it was given", status == 200 and "Name: hello from compose" in body, (status, body[:400])):
+            self.up.append(("stack", svc["uuid"], url, "Name: hello from compose"))
+
+    def docker_restart(self):
+        cmd = self.args.restart_docker
+        if not cmd:
+            return
+        say("== Docker restarts, as it does when the machine is restarted")
+        if not self.docker:
+            note("skipped: the script does not run next to the Docker GET.host uses")
+            return
+        if not self.up:
+            note("skipped: nothing is running that could come back")
+            return
+        # the file GET.host leaves in the proxy's folder to see whether Docker hands the folder on
+        sees = [self.docker, "exec", "gethost-proxy", "sh", "-c", "[ -e /dynamic/.seen-by-docker ] && echo yes || echo no"]
+        saw = run(sees)[1]
+        say("        $ " + cmd)
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=1500)
+            code, out = p.returncode, p.stdout + p.stderr
+        except subprocess.TimeoutExpired:
+            code, out = -1, "it had not ended after 25 minutes"
+        if not check("the command that restarts Docker succeeds", code == 0, tail(out)):
+            return
+        say("        that took %.0fs" % (time.time() - t0))
+        status, body = self.api.call("GET", "/healthz")
+        check("GET.host kept running", status == 200, (status, body))
+
+        c = {}
+        for _ in range(90):
+            status, c = self.api.call("POST", "/api/servers/%s/validate" % self.server["uuid"])
+            if status == 200 and isinstance(c, dict) and c.get("docker_version") and c.get("proxy_running"):
+                break
+            time.sleep(2)
+        c = c if isinstance(c, dict) else {"answer": c}
+        check("GET.host reaches Docker again", bool(c.get("docker_version")), c)
+        check("the proxy runs again, without having been started", bool(c.get("proxy_running")), c)
+        if saw == "yes":
+            seen = run(sees)[1]
+            check("and still sees the folder GET.host writes its rules to", seen == "yes", seen)
+        for name, uuid, url, expect in self.up:
+            status, body = self.fetch(url, expect=expect, tries=90, pause=2.0)
+            check("%s answers at its address again, by itself" % name, status == 200 and expect in body, (status, body[:300]))
+            check("  and GET.host shows it as running", self.status(uuid, ("running",)) == "running", self.api.ok("GET", "/api/resources/" + uuid)["status"])
+        if self.db:
+            out = ""
+            for _ in range(60):
+                code, out = self.sql(self.db, "select v from smoke;")
+                if code == 0:
+                    break
+                time.sleep(2)
+            check("the database is back, with what was in it", out == "before the backup", out)
+            check("  and GET.host shows it as running", self.status(self.db, ("running",)) == "running", self.api.ok("GET", "/api/resources/" + self.db)["status"])
+
+        name, uuid, url, expect = self.up[0]
+        _, status, log = self.deploy(uuid)
+        check("a deployment works after the restart", status == "success", tail(log))
+        status, body = self.fetch(url, expect=expect)
+        check("and what it deployed answers", status == 200 and expect in body, (status, body[:300]))
 
     def metrics(self):
         say("== Usage")
@@ -478,7 +549,7 @@ class Run:
         self.project, self.env = p["uuid"], p["environments"][0]["uuid"]
         try:
             self.proxy()
-            for step in (self.image_app, self.git_app, self.database, self.service, self.metrics):
+            for step in (self.image_app, self.git_app, self.database, self.service, self.docker_restart, self.metrics):
                 try:
                     step()
                 except Stop as e:
@@ -499,6 +570,9 @@ def main():
     ap.add_argument("--local", action="store_true", help="GET.host runs on this machine although the URL names it differently")
     ap.add_argument("--image", default=IMAGE, help="another copy of the %s image, for example from a registry mirror" % IMAGE)
     ap.add_argument("--keep", action="store_true", help="leave what was created, to look at it")
+    ap.add_argument("--restart-docker", metavar="COMMAND", default="",
+                    help="also restart Docker with this command once everything runs (it interrupts every container on the "
+                         "machine) and check that all of it comes back by itself; for example 'colima stop && colima start'")
     args = ap.parse_args()
     r = Run(args)
     try:

@@ -61,7 +61,9 @@ jobs:
           GETHOST_EMAIL: ci@example.com
           GETHOST_PASSWORD: only-for-this-runner
         # as root, like the service: git lets a user read only repositories of its own
-        run: sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup
+        run: >
+          sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup
+          --restart-docker 'systemctl restart docker'
       - name: Update (the installer keeps the port) and stop
         run: |
           sudo env "PATH=$PATH" ./scripts/install-linux.sh
@@ -114,12 +116,13 @@ jobs:
           docker buildx version
       - name: Install as a launchd agent
         run: ./scripts/install-macos.sh
+      # with the Docker machine stopped and started in the middle, which is what a restart of a Mac does
       - name: End-to-end check
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           GETHOST_EMAIL: ci@example.com
           GETHOST_PASSWORD: only-for-this-runner
-        run: python3 scripts/smoke-test.py --setup
+        run: python3 scripts/smoke-test.py --setup --restart-docker 'colima stop && colima start'
       - name: What GET.host, Docker and Colima say
         if: always()
         run: |
