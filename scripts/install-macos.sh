@@ -27,6 +27,15 @@ installed() {
 }
 PREFIX="${GETHOST_HOME:-$(installed -data)}"
 PREFIX="${PREFIX:-$HOME/.gethost}"
+# Docker separates the parts of a mount with ":", ssh reads % and $ as placeholders, and & < > would
+# have to be written differently in the launchd file below. Spaces and apostrophes are fine.
+case "$PREFIX" in
+  *:*|*\"*|*\\*|*%*|*\$*|*\&*|*\<*|*\>*|*[[:cntrl:]]*)
+    echo "GET.host cannot keep its files in \"$PREFIX\": choose a folder without : \" \\ % \$ & < > in its name"
+    echo "(GETHOST_HOME=/some/folder ./scripts/install-macos.sh)."
+    exit 1 ;;
+esac
+case "$PREFIX" in /*) ;; *) echo "GETHOST_HOME must be a full path starting with /, not \"$PREFIX\""; exit 1 ;; esac
 PORT="${GETHOST_PORT:-$(installed -addr)}"
 PORT="${PORT##*:}"
 PORT="${PORT:-8000}"
@@ -42,13 +51,28 @@ if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
   warn "No running Docker engine found."
   echo "    Recommended on Apple silicon:  brew install --cask orbstack   (then open OrbStack once)"
   echo "    Alternatives:                  brew install --cask docker     (Docker Desktop)"
-  echo "                                   brew install colima docker docker-compose && colima start --vm-type vz --cpu 6 --memory 16"
+  echo "                                   Colima, with Docker's command line tools from Homebrew:"
+  echo "                                     brew install colima docker docker-compose docker-buildx"
+  echo "                                     mkdir -p ~/.docker/cli-plugins   # where Docker looks for its plugins"
+  echo "                                     ln -sfn \"\$(brew --prefix)/bin/docker-compose\" ~/.docker/cli-plugins/docker-compose"
+  echo "                                     ln -sfn \"\$(brew --prefix)/bin/docker-buildx\" ~/.docker/cli-plugins/docker-buildx"
+  echo "                                     colima start --vm-type vz --cpu 4 --memory 8   # its defaults, 2 CPUs and 2 GB, are small for builds"
+  echo "                                   (Colima shares only your home folder with containers: keep GET.host's files there)"
   read -r -p "Continue installing GET.host anyway? [y/N] " ans
   [[ "$ans" =~ ^[Yy]$ ]] || exit 1
 else
   say "Docker $(docker version --format '{{.Server.Version}}') detected ($(docker info --format '{{.OperatingSystem}}'))"
 fi
-docker compose version >/dev/null 2>&1 || warn "docker compose plugin missing — needed for services and compose apps."
+# Homebrew puts Docker's plugins where Docker does not look for them: link them into ~/.docker/cli-plugins
+plugin_hint() {
+  if command -v brew >/dev/null; then
+    echo "    brew install docker-$1 && mkdir -p ~/.docker/cli-plugins && ln -sfn \"\$(brew --prefix)/bin/docker-$1\" ~/.docker/cli-plugins/docker-$1"
+  fi
+}
+if command -v docker >/dev/null; then
+  docker compose version >/dev/null 2>&1 || { warn "docker compose plugin missing — needed for services and compose apps."; plugin_hint compose; }
+  docker buildx version >/dev/null 2>&1 || { warn "docker buildx plugin missing — without it Docker builds images with its old builder."; plugin_hint buildx; }
+fi
 # /usr/bin/git exists on every Mac; it only works once the command line tools are installed
 git --version >/dev/null 2>&1 || { warn "git is not usable yet — installing the Xcode command line tools (needed to deploy from git)"; xcode-select --install || true; }
 
@@ -65,7 +89,8 @@ say "Building GET.host for darwin/$(uname -m)"
 mkdir -p "$PREFIX/bin" "$PREFIX/logs"
 chmod 700 "$PREFIX"   # holds the database, deploy keys and backups
 # built next to its destination and moved into place, so a running GET.host keeps its own file until it is restarted
-if ! (cd "$REPO" && CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=$(git describe --tags --always 2>/dev/null || echo dev)" -o "$PREFIX/bin/gethost.new" ./cmd/gethost); then
+# -buildvcs=false: Go would ask git about the checkout, and stop the build if git cannot answer
+if ! (cd "$REPO" && CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w -X main.version=$(git describe --tags --always 2>/dev/null || echo dev)" -o "$PREFIX/bin/gethost.new" ./cmd/gethost); then
   warn "The build failed. GET.host needs Go 1.26 or newer; this Mac has: $(go version 2>/dev/null || echo unknown)"
   echo "    With Homebrew:  brew upgrade go"
   exit 1

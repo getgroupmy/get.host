@@ -17,6 +17,10 @@ var q = executor.Quote
 
 func ContainerName(uuid string) string { return "gh-" + uuid }
 
+// BuiltHere reports whether an image carries the name that GET.host gives the builds of an
+// application on its server. Such an image is in no registry: once it is gone, it is gone.
+func BuiltHere(uuid, image string) bool { return strings.HasPrefix(image, ContainerName(uuid)+":") }
+
 // AsideName is the name a database's container carries while its replacement proves itself (see
 // PutBack). No other container of GET.host can have it: those of applications end in eight
 // characters of a deployment id.
@@ -56,6 +60,31 @@ const logRotation = "--log-opt max-size=10m --log-opt max-file=3"
 func SupportsLogRotation(driver string) bool {
 	driver = strings.TrimSpace(driver)
 	return driver == "json-file" || driver == "local"
+}
+
+// HasGit succeeds if git can be used. Looking for the command is not enough on a Mac: /usr/bin/git is
+// there on every one of them, and without Apple's command line tools all it does is ask — in a
+// window on the Mac's screen — whether to install them. Where that is the git in question, the
+// tools are looked for first, so that asking GET.host does not open that window.
+var HasGit = hasGit("/usr/bin/git")
+
+// hasGit is HasGit for a Mac whose own git is the file macGit.
+func hasGit(macGit string) string {
+	return `{ [ "$(uname -s)" != Darwin ] || [ "$(command -v git)" != ` + q(macGit) + ` ] || xcode-select -p >/dev/null 2>&1; } && git --version >/dev/null 2>&1`
+}
+
+// UsableDir refuses a directory for GET.host's files whose name some tool that GET.host drives
+// cannot be given: Docker separates the parts of a mount with ":", ssh reads % and $ in the name of
+// a file as placeholders and gives up on a double quote or a backslash it cannot pair up, and a
+// line break ends more than one of the files GET.host writes. Spaces, apostrophes and letters of
+// any alphabet are fine.
+func UsableDir(dir string) error {
+	for _, r := range dir {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`:"\%$`, r) {
+			return fmt.Errorf("the directory %q cannot hold the files of GET.host: its name contains %q, which Docker or ssh would misread (not usable: : \" \\ %% $ and control characters)", dir, string(r))
+		}
+	}
+	return nil
 }
 
 // PrivateDir creates a directory that only its owner can enter. GET.host keeps checkouts of private
@@ -114,6 +143,21 @@ type ProxyOptions struct {
 	HTTPPort    int
 	HTTPSPort   int
 	LogRotation bool
+}
+
+// mountProbe is a file GET.host leaves in the proxy's configuration folder to find out whether
+// Docker hands that folder to containers at all (see ProxySeesFolder). The proxy does not take it
+// for configuration: that is in .yml, .yaml and .toml files only.
+const mountProbe = ".seen-by-docker"
+
+// ProxySeesFolder prints "yes" if the running proxy finds the content of its configuration folder
+// and "no" if the folder arrived empty or unreadable. Docker reports no error in that case: the
+// proxy runs, and never sees a file GET.host writes for it. It happens where Docker runs in a
+// virtual machine that does not share the folder with this machine (on a Mac, Colima shares the
+// home folder only), and when GET.host runs in a container that has its data under another path
+// than the host.
+func ProxySeesFolder() string {
+	return "docker exec " + ProxyContainer + " sh -c " + q("[ -e /dynamic/"+mountProbe+" ] && echo yes || echo no")
 }
 
 // StartProxy returns a command that (re)creates the Traefik proxy container.
@@ -184,6 +228,7 @@ func StartProxy(o ProxyOptions) string {
 		"{ docker rm -f " + ProxyContainer + " >/dev/null 2>&1 || true; }",
 		EnsureNetworks(),
 		"mkdir -p " + q(o.DynamicDir),
+		": > " + q(path.Join(o.DynamicDir, mountProbe)),
 		strings.Join(args, " ") + " >/dev/null",
 		"docker network connect " + IngressNetwork + " " + ProxyContainer,
 		"docker start " + ProxyContainer,
@@ -202,12 +247,14 @@ func ProxyState() string {
 const ProxyHeader = "X-Gethost-Proxy"
 
 // InstanceRoute is the Traefik file-provider configuration that serves the dashboard on its domain.
+//
+// Its routers take everything under the host name, before any other route: see dashboardPriority.
 func InstanceRoute(domain string, port int, proxySecret string) string {
 	u, err := url.Parse(NormalizeDomain(domain))
 	if domain == "" || err != nil || u.Hostname() == "" {
 		return "# no instance domain configured\n"
 	}
-	rule := "      rule: \"Host(`" + u.Hostname() + "`)\"\n"
+	rule := "      rule: \"Host(`" + u.Hostname() + "`)\"\n" + fmt.Sprintf("      priority: %d\n", dashboardPriority)
 	middlewares, tagRequests := "", ""
 	if proxySecret != "" {
 		middlewares += "    gethost-proxy:\n      headers:\n        customRequestHeaders:\n          " + ProxyHeader + ": " + yamlQuoteLiteral(proxySecret) + "\n"
@@ -230,6 +277,26 @@ func InstanceRoute(domain string, port int, proxySecret string) string {
 	}
 	return out + "  routers:\n" + routers +
 		fmt.Sprintf("  services:\n    gethost:\n      loadBalancer:\n        servers:\n          - url: \"http://host.docker.internal:%d\"\n", port)
+}
+
+// dashboardPriority puts the routes of the dashboard before every other route for its host name.
+// Left alone, Traefik prefers the longer rule: an application at paas.example.com/blog would take
+// that path away from the dashboard at paas.example.com, and its pages would then belong to the
+// dashboard's own address — where a browser lets them act as whoever is signed in. The API gives
+// no application that host name (onDashboardHost there); with this the proxy does not either,
+// whatever is stored. The number is beyond the length of any rule that fits into a request to the
+// API, and within what Traefik takes on every platform; its own routes (the Let's Encrypt
+// challenge) still come first.
+const dashboardPriority = 2000000000
+
+// DomainHost is the host name of a domain, in lower case and without scheme, port or path ("" if
+// it has none).
+func DomainHost(d string) string {
+	u, err := url.Parse(NormalizeDomain(d))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // yamlQuoteLiteral double-quotes a string for YAML without the $ escaping compose files need.
@@ -404,7 +471,9 @@ func LogsCommand(uuid string, tail int, compose bool) string {
 	}
 	return fmt.Sprintf(`ids=$(%s); if [ -z "$ids" ]; then echo 'No containers found — deploy first.'; exit 0; fi; `+
 		`for c in $ids; do n=$(docker inspect -f '{{index .Config.Labels "%s"}}' "$c" 2>/dev/null); `+
-		`docker logs --timestamps --tail %d "$c" 2>&1 | sed "s/^\([^ ]*\) /\1 ${n:-$c} | /"; done | sort -s -k1,1 | tail -n %d`,
+		// LC_ALL=C: a log may hold bytes that are no text in the server's language, and the sed of
+		// macOS stops at the first of them ("illegal byte sequence"); the time stamps sort as bytes
+		`docker logs --timestamps --tail %d "$c" 2>&1 | LC_ALL=C sed "s/^\([^ ]*\) /\1 ${n:-$c} | /"; done | LC_ALL=C sort -s -k1,1 | tail -n %d`,
 		containerIDs(uuid, true), ComposeServiceLabel, tail, tail)
 }
 

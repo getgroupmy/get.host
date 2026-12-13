@@ -108,9 +108,16 @@ func (s *Server) cleanSetting(k, v string) (string, error) {
 		if u, err := url.Parse(v); err != nil || u.Path != "" {
 			return "", errors.New("the dashboard needs a domain of its own, without a path")
 		}
-		if local := s.localServer(); local != nil {
-			if err := s.domainConflict([]string{v}, local.ID, 0, false); err != nil {
+		// The dashboard shares its host name with nothing (see onDashboardHost). The name it already
+		// has is not looked at again: the page sends every setting with every save, and an
+		// installation from before this rule could save nothing at all until its domains are sorted.
+		if host := domainHost(v); host != s.dashboardHost() {
+			res, d, err := s.hostInUse(host)
+			if err != nil {
 				return "", err
+			}
+			if res != nil {
+				return "", fmt.Errorf("the %s “%s” already answers at %s — the dashboard needs a host name that nothing else uses", res.Kind, res.Name, d)
 			}
 		}
 	case "wildcard_domain":

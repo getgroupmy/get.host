@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -517,14 +519,12 @@ func TestProxyLabels(t *testing.T) {
 	}
 }
 
-func TestMainImageLabels(t *testing.T) {
-	cmd := MainImageLabels("u1", "web")
+func TestMainContainerLabels(t *testing.T) {
+	cmd := MainContainerLabels("u1", "web")
 	calls, out, err := fakeDocker(t, `case "$*" in
 		"ps -aq"*) echo c1; echo c2;;
-		"inspect -f {{.Image}} c1") echo sha256:one;;
-		"inspect -f {{.Image}} c2") echo sha256:two;;
-		"image inspect -f {{json .Config.Labels}} sha256:one") echo '{"a":"b"}';;
-		"image inspect -f {{json .Config.Labels}} sha256:two") echo null;;
+		"inspect -f {{json .Config.Labels}} c1") echo '{"a":"b"}';;
+		"inspect -f {{json .Config.Labels}} c2") echo null;;
 		*) return 1;;
 	esac`, cmd)
 	if err != nil {
@@ -533,12 +533,177 @@ func TestMainImageLabels(t *testing.T) {
 	if strings.TrimSpace(out) != "{\"a\":\"b\"}\nnull" {
 		t.Errorf("output %q", out)
 	}
-	if len(calls) == 0 || !strings.Contains(calls[0], "label=com.docker.compose.project=gh-u1") || !strings.Contains(calls[0], "label=com.docker.compose.service=web") {
+	if len(calls) != 3 || !strings.Contains(calls[0], "label=com.docker.compose.project=gh-u1") || !strings.Contains(calls[0], "label=com.docker.compose.service=web") {
 		t.Errorf("calls: %v", calls)
 	}
-	// an image that cannot be looked at is an error, not an image without labels
-	if _, out, err := fakeDocker(t, `case "$*" in "ps -aq"*) echo c1;; "inspect -f {{.Image}} c1") echo sha256:one;; *) return 1;; esac`, cmd); err == nil {
+	// The containers are asked, not their images: an image can be gone while its container runs on.
+	for _, c := range calls {
+		if strings.HasPrefix(c, "image ") || strings.Contains(c, "{{.Image}}") {
+			t.Errorf("an image was asked for: %s", c)
+		}
+	}
+	// a container that cannot be looked at is an error, not a container without labels
+	if _, out, err := fakeDocker(t, `case "$*" in "ps -aq"*) echo c1; echo c2;; "inspect -f {{json .Config.Labels}} c2") echo null;; *) return 1;; esac`, cmd); err == nil {
 		t.Errorf("no error: %s", out)
+	}
+	// no containers: nothing to say
+	if _, out, err := fakeDocker(t, `case "$*" in "ps -aq"*) ;; *) return 1;; esac`, cmd); err != nil || strings.TrimSpace(out) != "" {
+		t.Errorf("without containers: %v %q", err, out)
+	}
+}
+
+func TestComposeLabelNames(t *testing.T) {
+	m, err := ParseComposeModel(`{"services":{
+		"mapping":{"image":"a","labels":{"traefik.enable":"true","Plain":"1","empty":"","nothing":null}},
+		"list":{"image":"a","labels":["traefik.enable=true","with=equals=inside","bare"]},
+		"null":{"image":"a","labels":null},
+		"none":{"image":"a"}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := func(service string) string {
+		var out []string
+		for n := range m.Services[service].Labels {
+			out = append(out, n)
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	for service, want := range map[string]string{
+		"mapping": "Plain empty nothing traefik.enable", "list": "bare traefik.enable with", "null": "", "none": "", "not in the file": "",
+	} {
+		if got := names(service); got != want {
+			t.Errorf("%s: labels %q, want %q", service, got, want)
+		}
+	}
+	if _, err := ParseComposeModel(`{"services":{"web":{"image":"a","labels":"traefik.enable=true"}}}`); err == nil || !strings.Contains(err.Error(), "labels") {
+		t.Errorf("labels of a kind nobody writes were read as none: %v", err)
+	}
+}
+
+func TestComposeBuildLabels(t *testing.T) {
+	m, err := ParseComposeModel(`{"services":{
+		"mapping":{"build":{"context":".","labels":{"traefik.enable":"true","org.example.team":"web"}},"labels":{"other":"1"}},
+		"list":{"build":{"context":".","labels":["traefik.enable=true","bare"]}},
+		"plain":{"build":{"context":"."}},
+		"odd":{"build":{"context":".","labels":"traefik.enable=true"}},
+		"null":{"image":"a","build":null},
+		"pulled":{"image":"a","labels":{"traefik.enable":"true"}}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for service, want := range map[string]string{
+		"mapping": "org.example.team traefik.enable", "list": "bare traefik.enable", "plain": "", "odd": "", "null": "", "pulled": "", "not in the file": "",
+	} {
+		var got []string
+		for n := range m.Services[service].BuildLabels() {
+			got = append(got, n)
+		}
+		sort.Strings(got)
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: build labels %q, want %q", service, strings.Join(got, " "), want)
+		}
+	}
+}
+
+// git is there on every Mac, and without Apple's command line tools it only opens a window that
+// offers to install them: there, the tools are looked for before git is run.
+func TestHasGit(t *testing.T) {
+	type world struct {
+		os       string // what uname says
+		tools    bool   // xcode-select finds the command line tools
+		macGit   string // what the Mac's own git does: "works", "broken" or "" (none)
+		otherGit bool   // another git comes first on the PATH
+	}
+	for name, c := range map[string]struct {
+		world
+		has, macGitRun bool
+	}{
+		"a Mac without the tools: git is not run":          {world{os: "Darwin", macGit: "works"}, false, false},
+		"a Mac with the tools":                             {world{os: "Darwin", tools: true, macGit: "works"}, true, true},
+		"a Mac whose tools broke with an update of macOS":  {world{os: "Darwin", tools: true, macGit: "broken"}, false, true},
+		"a Mac with a git of its own (Homebrew), no tools": {world{os: "Darwin", macGit: "works", otherGit: true}, true, false},
+		"Linux":             {world{os: "Linux", macGit: "works"}, true, true},
+		"Linux without git": {world{os: "Linux"}, false, false},
+	} {
+		dir := t.TempDir()
+		first, mac := filepath.Join(dir, "first"), filepath.Join(dir, "usr bin") // a space: the name is quoted
+		for _, d := range []string{first, mac} {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := func(file, body string) {
+			if err := os.WriteFile(file, []byte("#!/bin/bash\n"+body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ran := filepath.Join(dir, "mac-git-ran")
+		script(filepath.Join(first, "uname"), "echo "+c.os)
+		if c.os == "Darwin" {
+			script(filepath.Join(first, "xcode-select"), map[bool]string{true: "echo /Library/Developer/CommandLineTools", false: "echo 'xcode-select: error: unable to get active developer directory' >&2; exit 2"}[c.tools])
+		}
+		switch c.macGit {
+		case "works":
+			script(filepath.Join(mac, "git"), ": > "+q(ran)+"; echo git version 2.50.1")
+		case "broken":
+			script(filepath.Join(mac, "git"), ": > "+q(ran)+"; echo 'xcrun: error: invalid active developer path' >&2; exit 1")
+		}
+		if c.otherGit {
+			script(filepath.Join(first, "git"), "echo git version 2.51.0")
+		}
+		cmd := exec.Command("/bin/bash", "-c", hasGit(filepath.Join(mac, "git")))
+		cmd.Env = []string{"PATH=" + first + ":" + mac}
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != c.has {
+			t.Errorf("%s: git usable = %v, want %v (%v: %s)", name, err == nil, c.has, err, out)
+		}
+		if len(out) != 0 {
+			t.Errorf("%s: the check prints %q", name, out)
+		}
+		if _, err := os.Stat(ran); (err == nil) != c.macGitRun {
+			t.Errorf("%s: the Mac's own git was run = %v, want %v", name, err == nil, c.macGitRun)
+		}
+	}
+	if HasGit != hasGit("/usr/bin/git") {
+		t.Error("the Mac's own git is /usr/bin/git")
+	}
+}
+
+func TestUsableDir(t *testing.T) {
+	for _, dir := range []string{"/var/lib/gethost", "/Users/me/.gethost", "/Volumes/My Disk/gethost", "/Volumes/Tom's SSD/get host", "/Users/José/データ/gethost (2)", "/srv/a&b/<c>/#1/~x/[y]/{z}/;*?!@+=,"} {
+		if err := UsableDir(dir); err != nil {
+			t.Errorf("%s: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{"/srv/a:b", `/srv/a"b`, `/srv/a\b`, "/srv/100%", "/srv/$HOME", "/srv/a\nb", "/srv/a\tb", "/srv/a\x00b", "/srv/a\x7fb"} {
+		if err := UsableDir(dir); err == nil {
+			t.Errorf("%q was taken", dir)
+		}
+	}
+	if err := UsableDir("/srv/50%/x"); err == nil || !strings.Contains(err.Error(), `"/srv/50%/x"`) || !strings.Contains(err.Error(), `contains "%"`) {
+		t.Errorf("the message does not name the directory and the character: %v", err)
+	}
+}
+
+// Logs may hold bytes that are no text in the language of the server: the sed of macOS stops at the
+// first of them unless it is told to read bytes.
+func TestComposeLogsAreReadAsBytes(t *testing.T) {
+	cmd := LogsCommand("u1", 50, true)
+	if !strings.Contains(cmd, "| LC_ALL=C sed ") || !strings.Contains(cmd, "| LC_ALL=C sort -s -k1,1 ") {
+		t.Errorf("sed and sort are not told to read bytes: %s", cmd)
+	}
+	_, out, err := fakeDocker(t, `case "$1" in
+		ps) echo c1; echo c2;;
+		inspect) [ "$4" = c1 ] && echo web || echo db;;
+		logs) if [ "$5" = c1 ]; then printf '2026-03-01T10:00:02Z caf\351 au lait\n2026-03-01T10:00:00Z first\n'; else printf '2026-03-01T10:00:01Z \377\376 second\n'; fi;;
+	esac`, cmd)
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	want := "2026-03-01T10:00:00Z web | first\n2026-03-01T10:00:01Z db | \xff\xfe second\n2026-03-01T10:00:02Z web | caf\xe9 au lait\n"
+	if out != want {
+		t.Errorf("merged log:\n got %q\nwant %q", out, want)
 	}
 }
 
@@ -573,9 +738,21 @@ func TestStartProxy(t *testing.T) {
 		t.Errorf("options not applied: %s", withMail)
 	}
 	// the proxy is on both networks before it handles its first request
-	calls, out, err := fakeDocker(t, `case "$*" in "network inspect"*|"inspect gethost-proxy") return 1;; esac`, cmd)
+	dyn := filepath.Join(t.TempDir(), "data dir", "proxy", "dynamic")
+	calls, out, err := fakeDocker(t, `case "$*" in "network inspect"*|"inspect gethost-proxy") return 1;; esac`, StartProxy(ProxyOptions{DynamicDir: dyn}))
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
+	}
+	// a file is left in its folder, by which GET.host sees whether Docker hands the folder over
+	if _, err := os.Stat(filepath.Join(dyn, ".seen-by-docker")); err != nil {
+		t.Errorf("no file to look for in the proxy's folder: %v", err)
+	}
+	if !strings.Contains(strings.Join(calls, "\n"), "-v "+dyn+":/dynamic:ro ") {
+		t.Errorf("the folder is not mounted: %v", calls)
+	}
+	seen, out, err := fakeDocker(t, `echo yes`, ProxySeesFolder())
+	if err != nil || out != "yes\n" || len(seen) != 1 || seen[0] != "exec gethost-proxy sh -c [ -e /dynamic/.seen-by-docker ] && echo yes || echo no" {
+		t.Errorf("looking for the file in the proxy: %v %q %v", err, out, seen)
 	}
 	var verbs []string
 	for _, c := range calls {
@@ -756,6 +933,88 @@ func TestInstanceRoute(t *testing.T) {
 	r = InstanceRoute("http://gethost.local", 8000, "")
 	if strings.Contains(r, "gethost-proxy") || !strings.Contains(r, "service: gethost") {
 		t.Errorf("route without secret: %s", r)
+	}
+}
+
+// Traefik prefers the longer rule: left alone, an application at paas.example.com/blog would take
+// that path from the dashboard at paas.example.com. Every router of the dashboard comes first for
+// its host name, whatever the rules of the applications are.
+func TestDashboardRoutesComeFirst(t *testing.T) {
+	const first = "      rule: \"Host(`paas.example.com`)\"\n      priority: 2000000000\n"
+	for domain, routers := range map[string]int{"https://paas.example.com": 2, "http://paas.example.com": 1, "https://paas.example.com:8443": 2} {
+		r := InstanceRoute(domain, 8000, "s3cret")
+		if strings.Count(r, first) != routers || strings.Count(r, "priority:") != routers || strings.Count(r, "      rule: ") != routers {
+			t.Errorf("%s: %d routers are expected, each first for its host name:\n%s", domain, routers, r)
+		}
+	}
+	// the longest rule an application can get stays far behind: Traefik goes by the length of the rule
+	domains := make([]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		domains = append(domains, fmt.Sprintf("https://%s.example.com/%s", strings.Repeat("a", 60)+strconv.Itoa(i), strings.Repeat("p", 200)))
+	}
+	for _, l := range RouteLabels("key", "x", domains, 80) {
+		if name, rule, _ := strings.Cut(l, "="); strings.HasSuffix(name, ".rule") && len(rule) >= dashboardPriority/1000 {
+			t.Fatalf("a rule of %d characters comes close to the dashboard's priority", len(rule))
+		}
+		if strings.Contains(l, ".priority=") {
+			t.Fatalf("an application's route sets a priority: %s", l)
+		}
+	}
+}
+
+func TestDomainHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://PaaS.Example.com": "paas.example.com", "paas.example.com": "paas.example.com", "http://paas.example.com:8080/blog": "paas.example.com",
+		"paas.example.com/a/b": "paas.example.com", "https://xn--bcher-kva.example/": "xn--bcher-kva.example", "": "", "http://": "",
+	} {
+		if got := DomainHost(in); got != want {
+			t.Errorf("DomainHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A build made on the server is in no registry; any other image name can be pulled.
+func TestBuiltHere(t *testing.T) {
+	for image, want := range map[string]bool{
+		"gh-abc123:0a1b2c3d": true, "gh-abc123:latest": true,
+		"gh-abc123": false, "gh-abc1234:0a1b2c3d": false, "gh-abc12:0a1b2c3d": false, "registry.example.com/gh-abc123:1": false,
+		"nginx@sha256:" + strings.Repeat("a", 64): false, "nginx:alpine": false, "": false,
+	} {
+		if got := BuiltHere("abc123", image); got != want {
+			t.Errorf("BuiltHere(abc123, %q) = %v, want %v", image, got, want)
+		}
+	}
+}
+
+// Compose fetches the image of a service that it has just built when the service names an image and
+// asks for a pull whatever is on the server.
+func TestPullsOverBuild(t *testing.T) {
+	parse := func(svc string) ComposeService {
+		t.Helper()
+		m, err := ParseComposeModel(`{"services":{"web":` + svc + `}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Services["web"]
+	}
+	for svc, want := range map[string]bool{
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"always"}`:         true,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"refresh"}`:        true,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"daily"}`:          true,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"every_2h"}`:       true,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"something-new"}`:  true, // what is not known to leave the build alone
+		`{"image":"x/y","build":{"context":"."}}`:                                false,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"missing"}`:        false,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"if_not_present"}`: false,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"never"}`:          false,
+		`{"image":"x/y","build":{"context":"."},"pull_policy":"build"}`:          false,
+		`{"build":{"context":"."},"pull_policy":"always"}`:                       false, // no name to pull
+		`{"image":"x/y","pull_policy":"always"}`:                                 false, // nothing is built
+		`{"image":"x/y","build":null,"pull_policy":"always"}`:                    false,
+	} {
+		if got := parse(svc).PullsOverBuild(); got != want {
+			t.Errorf("%s: PullsOverBuild = %v, want %v", svc, got, want)
+		}
 	}
 }
 

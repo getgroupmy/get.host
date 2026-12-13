@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -408,7 +409,7 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		fail(w, err)
 		return
 	}
-	if err := s.domainConflict(domains, sv.ID, 0, sv.IsLocal); err != nil {
+	if err := s.domainConflict(domains, sv.ID, 0); err != nil {
 		fail(w, err)
 		return
 	}
@@ -580,7 +581,7 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 			}
 			config, domains = c, c.Domains
 		}
-		if err := s.domainConflict(domains, sv.ID, res.ID, sv.IsLocal); err != nil {
+		if err := s.domainConflict(domains, sv.ID, res.ID); err != nil {
 			fail(w, err)
 			return
 		}
@@ -779,12 +780,53 @@ func (s *Server) listDeployments(w http.ResponseWriter, r *http.Request, u *stor
 	if res == nil {
 		return
 	}
-	d, err := s.Store.Deployments(res.ID, 50)
+	// The newest fifty also say which builds are kept: a kept build belongs to one of the newest
+	// successful deployments, and whether a listed one is among them shows before the list ends.
+	all, err := s.Store.Deployments(res.ID, 50)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, d)
+	// It goes by what a deployment left behind, not by where the application comes from today: that
+	// can be changed, and the older deployments stay what they were.
+	canRollBack := func(d *store.Deployment) bool { return false }
+	if res.Kind == store.KindApp {
+		if c, err := docker.ParseApp(res.Config); err == nil {
+			if c.BuildPack == "compose" { // goes back by deploying the commit again
+				canRollBack = func(d *store.Deployment) bool { return reFullCommit.MatchString(d.CommitSHA) }
+			} else {
+				kept := deploy.KeptImages(all, c.KeepImages, "")
+				canRollBack = func(d *store.Deployment) bool {
+					switch {
+					case d.Image == "":
+						return false
+					case docker.BuiltHere(res.UUID, d.Image): // only the newest builds are kept on the server
+						return kept[d.Image]
+					}
+					return true // an image from a registry is pulled again if it is gone
+				}
+			}
+		}
+	}
+	out := make([]listedDeployment, len(all))
+	for i := range all {
+		d := &all[i]
+		out[i] = listedDeployment{Deployment: d, CanRollBack: d.Status == "success" && canRollBack(d)}
+	}
+	writeJSON(w, 200, out)
+}
+
+// reFullCommit is a commit as a deployment records it: the whole hash, SHA-1 or SHA-256.
+var reFullCommit = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// listedDeployment is a deployment in the list of its resource.
+type listedDeployment struct {
+	*store.Deployment
+	// CanRollBack says whether the version of this deployment can be put back as it was. For an
+	// application that is built on the server that takes the build, and only the newest are kept:
+	// it goes by the setting as it is now (a rollback to a build that is gone after all fails with
+	// a message that says so).
+	CanRollBack bool `json:"can_roll_back"`
 }
 
 // getDeployment returns a deployment and its log. With ?after=<log_cursor of the previous answer>
@@ -854,8 +896,10 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, u *s
 		fail(w, err)
 		return
 	}
-	// a compose project has no single image: it goes back by deploying the commit again
-	if c.BuildPack == "compose" && d.CommitSHA == "" {
+	// A compose project has no single image: it goes back by deploying the commit again. (A
+	// deployment from the time when the application was a single image has the start of that
+	// image's digest in the place of a commit.)
+	if c.BuildPack == "compose" && !reFullCommit.MatchString(d.CommitSHA) {
 		writeErr(w, 400, "this deployment recorded no commit to go back to")
 		return
 	}
@@ -940,31 +984,44 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request, u *store.
 	}
 }
 
-func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
-	b, res := s.backupFromPath(w, r)
+// openBackup finds the backup that the path names and its file on the server. Without a stream it
+// has answered the request.
+func (s *Server) openBackup(w http.ResponseWriter, r *http.Request) (b *store.Backup, res *store.Resource, stream func(io.Writer) error) {
+	b, res = s.backupFromPath(w, r)
 	if b == nil {
-		return
+		return nil, nil, nil
 	}
 	if b.Status != "success" {
 		writeErr(w, 409, "this backup did not finish, there is nothing to download")
-		return
+		return nil, nil, nil
 	}
 	stream, err := s.Engine.OpenBackup(r.Context(), res, b)
 	if err != nil {
 		if errors.Is(err, deploy.ErrBackupMissing) {
 			writeErr(w, 404, err.Error())
-			return
+			return nil, nil, nil
 		}
 		writeErr(w, 502, "could not read the backup from the server: "+err.Error())
+		return nil, nil, nil
+	}
+	return b, res, stream
+}
+
+func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
+	b, res, stream := s.openBackup(w, r)
+	if stream == nil {
 		return
 	}
-	s.Store.Audit(u.Email, "download backup", res.Name+" "+b.Filename)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s"`, slug(res.Name), b.Filename))
 	w.Header().Set("Cache-Control", "no-store")
 	if b.Size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(b.Size, 10))
 	}
+	if r.Method == http.MethodHead {
+		return // what a download manager asks first: the file is not read for it
+	}
+	s.Store.Audit(u.Email, "download backup", res.Name+" "+b.Filename)
 	if err := stream(w); err != nil && r.Context().Err() == nil {
 		// the headers are out: all that is left is to cut the connection, so the download fails visibly
 		panic(http.ErrAbortHandler)

@@ -36,9 +36,15 @@ type Server struct {
 	TrustedProxies []*net.IPNet
 	// DeviceKey signs the cookie that marks a browser as one that has signed in before.
 	DeviceKey []byte
+	// SessionKey is what the keys of browser sessions are made with (see sessionKey). Left empty, one
+	// is made up for this run, and browsers sign in again after a restart.
+	SessionKey []byte
 
-	limiter loginLimiter
-	setupMu sync.Mutex
+	limiter     loginLimiter
+	setupMu     sync.Mutex
+	madeUpKey   sync.Once
+	fallbackKey []byte
+	tickets     ticketBox
 }
 
 func (s *Server) Handler() http.Handler {
@@ -123,7 +129,8 @@ func (s *Server) Handler() http.Handler {
 	a("GET /api/resources/{uuid}/backups", s.listBackups)
 	a("POST /api/resources/{uuid}/backups", s.createBackup)
 	a("POST /api/backups/{uuid}/restore", s.restoreBackup)
-	a("GET /api/backups/{uuid}/download", s.downloadBackup)
+	a("POST /api/backups/{uuid}/download-ticket", s.backupTicket)
+	m.HandleFunc("GET /api/backups/{uuid}/download", s.downloadRoute)
 	a("DELETE /api/backups/{uuid}", s.deleteBackup)
 
 	// anything else below /api and /webhooks is an error, not the dashboard
@@ -206,27 +213,30 @@ func hashToken(t string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// currentUser tells who sent a request: the owner of the API token it carries, or of the browser
+// session it belongs to. A session is a cookie together with its key (see sessionKey): a cookie
+// that comes alone, or with another key, is nobody's.
 func (s *Server) currentUser(r *http.Request) (*store.User, bool, error) {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		u, err := s.Store.APITokenUser(hashToken(strings.TrimPrefix(h, "Bearer ")))
 		return u, true, err
 	}
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
+	tok, found := s.sessionToken(r)
+	if !found {
 		return nil, false, store.ErrNotFound
 	}
-	u, err := s.Store.SessionUser(hashToken(c.Value))
+	u, err := s.Store.SessionUser(hashToken(tok))
 	return u, false, err
 }
 
 // ownPage guards the requests that work without a session: creating the first account, signing in
-// and out. They carry the header of the dashboard like every other request that changes something.
-// A page on another site cannot add it, so it can neither set up a fresh instance with a password
-// of its choosing nor sign a visitor in or out.
+// and out. They carry the header of the dashboard like every other request it sends. A page on
+// another site cannot add it without a CORS preflight, which GET.host never grants, so it can
+// neither set up a fresh instance with a password of its choosing nor sign a visitor in or out.
 func ownPage(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-GetHost") != "1" {
-			writeErr(w, 403, "missing X-GetHost header")
+		if r.Header.Get(dashboardHeader) == "" {
+			writeErr(w, 403, "missing "+dashboardHeader+" header")
 			return
 		}
 		h(w, r)
@@ -235,15 +245,16 @@ func ownPage(h http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) auth(h func(http.ResponseWriter, *http.Request, *store.User), adminOnly bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, viaToken, err := s.currentUser(r)
+		// A browser session counts only with its key in the dashboard's header, whatever the method.
+		// That also keeps other websites out: they can make a browser send the cookie, never the header.
+		u, _, err := s.currentUser(r)
 		if err != nil {
-			writeErr(w, 401, "authentication required")
-			return
-		}
-		// CSRF: cookie-authenticated mutations must carry the custom header set by the dashboard.
-		// A page on another origin cannot add it without a CORS preflight, which GET.host never grants.
-		if !viaToken && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-GetHost") != "1" {
-			writeErr(w, 403, "missing X-GetHost header")
+			msg := "authentication required"
+			if hasSessionCookie(r) && r.Header.Get("Authorization") == "" {
+				msg = "sign in again: a session cookie counts only together with the key that signing in returns " +
+					"(the dashboard sends it in the " + dashboardHeader + " header) — scripts use an API token"
+			}
+			writeErr(w, 401, msg)
 			return
 		}
 		if adminOnly && !u.IsAdmin {

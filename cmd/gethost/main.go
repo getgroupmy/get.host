@@ -21,6 +21,7 @@ import (
 
 	"github.com/getgroupmy/get.host/internal/api"
 	"github.com/getgroupmy/get.host/internal/deploy"
+	"github.com/getgroupmy/get.host/internal/docker"
 	"github.com/getgroupmy/get.host/internal/notify"
 	"github.com/getgroupmy/get.host/internal/scheduler"
 	"github.com/getgroupmy/get.host/internal/store"
@@ -69,6 +70,10 @@ func main() {
 	}
 	if abs, err := filepath.Abs(*dataDir); err == nil {
 		*dataDir = abs
+	}
+	// before anything is created there: a name that Docker or ssh would misread
+	if err := docker.UsableDir(*dataDir); err != nil {
+		log.Fatal(err)
 	}
 	if *workers < 1 {
 		*workers = 1
@@ -121,6 +126,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// makes the key that a browser session needs next to its cookie
+	sessionSecret, err := secret(st, "session_secret")
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -137,11 +147,13 @@ func main() {
 		(&scheduler.Scheduler{Store: st, Engine: eng, Notifier: n}).Run(ctx)
 	}()
 
+	dashboard := &api.Server{
+		Store: st, Engine: eng, Web: web.Files, Port: port, Version: version,
+		ProxySecret: proxySecret, DeviceKey: []byte(deviceSecret), SessionKey: []byte(sessionSecret), TrustedProxies: trusted,
+	}
+	dashboard.LogSharedDashboardName()
 	srv := &http.Server{
-		Handler: (&api.Server{
-			Store: st, Engine: eng, Web: web.Files, Port: port, Version: version,
-			ProxySecret: proxySecret, DeviceKey: []byte(deviceSecret), TrustedProxies: trusted,
-		}).Handler(),
+		Handler:           dashboard.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No ReadTimeout or WriteTimeout: logs, backups and installs stream for as long as they take.

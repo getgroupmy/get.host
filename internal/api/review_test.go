@@ -86,7 +86,7 @@ func (c *client) abandoned(method, path string, busy <-chan struct{}) {
 	if err != nil {
 		c.h.t.Fatal(err)
 	}
-	req.Header.Set("X-GetHost", "1")
+	req.Header.Set("X-GetHost", c.headerValue())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

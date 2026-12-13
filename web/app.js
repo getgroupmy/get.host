@@ -42,8 +42,29 @@ function nodes(children) {
 function attach(el, ...children) { el.append(...nodes(children)); return el; }
 function put(el, ...children) { el.replaceChildren(...nodes(children)); return el; }
 
+// Signing in sets a cookie and returns a key, and GET.host takes the two only together. The browser
+// sends the cookie to everything under this host name, whatever the port: also to an application
+// that was given the same name. The key stays in storage that only pages of the dashboard's own
+// address can read, and travels in a header that only they can send.
+const KEY_STORE = 'gethost.session_key';
+let keyInMemory = ''; // where the browser offers no storage: until the page is closed
+
+function sessionKey() {
+  let k = keyInMemory;
+  try { k = localStorage.getItem(KEY_STORE) || k; } catch (e) { /* no storage */ }
+  return /^[0-9a-f]{64}$/.test(k) ? k : '';
+}
+
+function rememberKey(k) {
+  keyInMemory = k || '';
+  try {
+    if (k) localStorage.setItem(KEY_STORE, k); else localStorage.removeItem(KEY_STORE);
+  } catch (e) { /* no storage */ }
+}
+
 async function request(method, path, body) {
-  const init = { method, headers: { 'X-GetHost': '1' }, credentials: 'same-origin' };
+  // without a session the header still says that the request comes from the dashboard's own page
+  const init = { method, headers: { 'X-GetHost': sessionKey() || '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -269,7 +290,7 @@ const ICONS = {
 function layout(active, ...content) {
   const link = (href, icon, label, key) => h('a', { href, class: active === key ? 'active' : '' }, h('span', { html: ICONS[icon] }), label);
   const main = h('main', { class: 'main' }, content);
-  const signOut = guard(async () => { await api('POST', '/api/auth/logout'); ME = null; if (location.hash === '#/login') route(); else location.hash = '#/login'; });
+  const signOut = guard(async () => { await api('POST', '/api/auth/logout'); rememberKey(''); ME = null; if (location.hash === '#/login') route(); else location.hash = '#/login'; });
   put($app, h('div', { class: 'shell' },
     h('aside', { class: 'sidebar' },
       h('a', { class: 'brand', href: '#/' }, h('img', { src: '/logo.svg', alt: '' }), h('span', null, 'GET', h('b', null, '.'), 'host')),
@@ -329,7 +350,8 @@ function authPage(setup) {
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     busy(btn, async () => {
-      await api('POST', setup ? '/api/auth/setup' : '/api/auth/login', { email: email.value, password: pw.value });
+      const session = await api('POST', setup ? '/api/auth/setup' : '/api/auth/login', { email: email.value, password: pw.value });
+      rememberKey(session.session_key);
       document.getElementById('toasts').replaceChildren(); // "invalid email or password" is over now
       // route() asks the server who is signed in now
       if (location.hash === '#/login' || location.hash === '') location.hash = '#/';
@@ -711,7 +733,17 @@ async function tabOverview(r, body, nav) {
 
 function deploymentTable(r, deps, withRollback) {
   const compose = r.kind === 'application' && r.config.build_pack === 'compose';
-  const canRollBack = (d) => d.status === 'success' && (compose ? !!d.commit_sha : !!d.image);
+  // what is built on the server from a repository can be built again once its build is gone
+  const built = r.kind === 'application' && r.config.source === 'git' && !compose;
+  const again = (d) => (e) => {
+    e.stopPropagation();
+    busy(e.currentTarget, async () => {
+      const short = d.commit_sha.slice(0, 7);
+      if (!(await confirmDialog('Build again', `The build of commit ${short} is no longer kept on the server. Build that commit again and deploy it?`, 'Build and deploy'))) return;
+      const nd = await api('POST', `/api/resources/${r.uuid}/deploy`, { commit: d.commit_sha });
+      location.hash = '#/d/' + nd.uuid;
+    })();
+  };
   return h('div', { class: 'card flush' }, h('table', null,
     h('thead', null, h('tr', null, h('th', null, 'Status'), h('th', null, 'Version'), h('th', null, 'Trigger'), h('th', null, 'Duration'), h('th', null, 'When'), withRollback ? h('th', null, '') : null)),
     h('tbody', null, deps.map((d) => h('tr', { class: 'click', onclick: rowOpen('#/d/' + d.uuid) },
@@ -720,7 +752,7 @@ function deploymentTable(r, deps, withRollback) {
       h('td', { class: 'muted small' }, d.trigger),
       h('td', { class: 'muted small' }, duration(d)),
       h('td', { class: 'muted small' }, ago(d.created_at)),
-      withRollback ? h('td', { class: 'right' }, canRollBack(d) ? h('button', { class: 'small', onclick: (e) => {
+      withRollback ? h('td', { class: 'right' }, d.can_roll_back ? h('button', { class: 'small', onclick: (e) => {
         e.stopPropagation();
         const btn = e.currentTarget;
         busy(btn, async () => {
@@ -729,14 +761,23 @@ function deploymentTable(r, deps, withRollback) {
           const nd = await api('POST', `/api/deployments/${d.uuid}/rollback`);
           location.hash = '#/d/' + nd.uuid;
         })();
-      } }, 'Roll back') : null) : null)))));
+      } }, 'Roll back') : (built && d.status === 'success' && isCommit(d.commit_sha)
+        ? h('button', { class: 'small', title: 'Its build is no longer kept: build the commit again', onclick: again(d) }, 'Build again') : null)) : null)))));
 }
+
+// A deployment that was built from a repository records the whole hash of its commit. (One that ran
+// an image from a registry has the start of the image's digest in that place.)
+function isCommit(sha) { return /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha || ''); }
 
 async function tabDeployments(r, body, nav) {
   const table = h('div');
   attach(body, table);
+  const built = r.kind === 'application' && r.config.source === 'git' && r.config.build_pack !== 'compose';
   const render = (deps) => {
-    put(table, deps.length ? deploymentTable(r, deps, r.kind === 'application') : h('div', { class: 'empty' }, 'No deployments yet.'));
+    // builds are kept for the newest deployments only: say so where older ones have the other button
+    const notKept = built && deps.some((d) => d.status === 'success' && isCommit(d.commit_sha) && !d.can_roll_back);
+    put(table, deps.length ? deploymentTable(r, deps, r.kind === 'application') : h('div', { class: 'empty' }, 'No deployments yet.'),
+      notKept ? h('p', { class: 'hint', style: 'margin-top:10px' }, `“Roll back” puts a build back as it was. The server keeps the builds of the last ${r.config.keep_images || 3} versions for that (“Images kept for rollback” in the settings of this application); an older version is built again from its commit.`) : null);
   };
   const load = async () => render(await api('GET', `/api/resources/${r.uuid}/deployments`));
   await load();
@@ -1001,7 +1042,12 @@ async function tabBackups(r, body, nav) {
         h('td', null, b.status === 'success' ? bytes(b.size) : '—'),
         h('td', { class: 'muted small' }, ago(b.created_at)),
         h('td', { class: 'right' }, h('div', { class: 'row', style: 'justify-content:flex-end' },
-          b.status === 'success' ? h('a', { class: 'btn small', href: `/api/backups/${b.uuid}/download` }, 'Download') : null,
+          b.status === 'success' ? h('button', { class: 'small', onclick: busy(null, async () => {
+            // the browser fetches the file by itself and cannot send the session key along:
+            // a ticket opens this one download
+            const ticket = await api('POST', `/api/backups/${b.uuid}/download-ticket`);
+            location.assign(ticket.url);
+          }) }, 'Download') : null,
           b.status === 'success' ? h('button', { class: 'small', onclick: busy(null, async () => {
             if (!(await confirmDialog('Restore backup', `Restore ${b.filename} into ${r.name}? ${restoreNote}`, 'Restore', true))) return;
             toast('Restoring…');
@@ -1235,6 +1281,7 @@ async function serverPage(nav, uuid) {
       row(c.reachable, 'Reachable', c.os ? `${c.os} ${c.arch}` : c.error),
       row(!!c.docker_version, 'Docker', c.docker_version || (c.reachable ? c.error : '')),
       row(!!c.compose_version, 'Docker Compose', c.compose_version || 'needed for compose projects and one-click services'),
+      row(!!c.buildx_version, 'Docker Buildx', c.buildx_version || 'missing — Docker falls back to its old builder, which cannot build Dockerfiles that use newer features (RUN --mount, heredocs)'),
       row(c.git, 'git', c.git ? '' : 'needed for Git deployments'),
       row(c.nixpacks, 'nixpacks', c.nixpacks ? '' : 'optional — builds apps without a Dockerfile'),
       row(c.proxy_running, 'Proxy', c.proxy_running ? 'running' : 'not running')));
@@ -1438,7 +1485,11 @@ async function route() {
   const hash = location.hash.replace(/^#/, '') || '/';
   if (!ME) {
     try {
+      const loadedWith = STATE.version;
       STATE = await api('GET', '/api/auth/state');
+      // GET.host was upgraded while this page was open: what runs here is the script of the version
+      // before. The page is loaded anew, once — the page that comes up knows the new version only.
+      if (loadedWith && STATE.version && STATE.version !== loadedWith) { location.reload(); return; }
       ME = STATE.user || null;
       setTitle();
     } catch (e) { /* offline: the sign-in form says so when used */ }

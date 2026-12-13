@@ -83,12 +83,13 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Store.Audit(u.Email, "setup", "instance")
-	if err := s.startSession(w, r, u); err != nil {
+	key, err := s.startSession(w, r, u)
+	if err != nil {
 		fail(w, err)
 		return
 	}
 	s.markDevice(w, r, u.ID)
-	writeJSON(w, 200, u)
+	writeJSON(w, 200, signedIn{User: u, SessionKey: key})
 }
 
 // ---------------- login throttling ----------------
@@ -266,36 +267,122 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid email or password")
 		return
 	}
-	if err := s.startSession(w, r, u); err != nil {
+	sessionKey, err := s.startSession(w, r, u)
+	if err != nil {
 		fail(w, err)
 		return
 	}
 	s.markDevice(w, r, u.ID)
 	s.Store.Audit(u.Email, "login", s.clientIP(r))
-	writeJSON(w, 200, u)
+	writeJSON(w, 200, signedIn{User: u, SessionKey: sessionKey})
 }
 
 func secureRequest(r *http.Request) bool {
 	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 }
 
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) error {
+// dashboardHeader is the header that the dashboard's own page sends with every request. A page on
+// another website cannot add it: the browser would ask GET.host for permission first (a CORS
+// preflight), and GET.host never gives it.
+const dashboardHeader = "X-GetHost"
+
+// signedIn answers setup and login: the account, and the key of the session that has just begun.
+type signedIn struct {
+	*store.User
+	SessionKey string `json:"session_key"`
+}
+
+// sessionSecret is SessionKey, or a secret made up for this run where none was configured: whoever
+// holds only a cookie must never be able to work out the key that belongs to it.
+func (s *Server) sessionSecret() []byte {
+	if len(s.SessionKey) > 0 {
+		return s.SessionKey
+	}
+	s.madeUpKey.Do(func() { s.fallbackKey = []byte(store.RandomHex(32)) })
+	return s.fallbackKey
+}
+
+// sessionKey is the second half of a browser session. The first is the cookie, and a browser sends
+// that to everything that answers under the dashboard's host name, on any port and path — to an
+// application that was given the same name, too, which could then use the dashboard as whoever is
+// signed in. The key goes to the dashboard's page when it signs in. The page keeps it in storage
+// that only pages of the dashboard's own address (scheme, name and port) can read, and sends it in
+// dashboardHeader with every request. A cookie without its key is not a session.
+func (s *Server) sessionKey(token string) string {
+	mac := hmac.New(sha256.New, s.sessionSecret())
+	mac.Write([]byte("session key\n" + token))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// sessionCookieName names the session cookie of the address a request came to. A browser keeps
+// cookies per host name, whatever the scheme and the port, while the key of a session stays with
+// one address. Opened at two addresses under one name — through the proxy and directly at its
+// port, say — the dashboard holds two sessions, and with one cookie for both, signing in at either
+// would end the other. Worse, a browser lets a page that was loaded without HTTPS not replace a
+// cookie that was set with it: while the HTTPS address is signed in, the plain one could not sign
+// in at all — the address that is left when the proxy is down.
+func sessionCookieName(r *http.Request) string {
+	name := sessionCookie
+	if _, port, err := net.SplitHostPort(r.Host); err == nil && port != "" && len(port) <= 5 && strings.Trim(port, "0123456789") == "" {
+		name += "_" + port
+	}
+	if secureRequest(r) {
+		name += "_tls"
+	}
+	return name
+}
+
+// isSessionCookie reports whether a cookie is the session cookie of one of the dashboard's addresses.
+func isSessionCookie(name string) bool {
+	return name == sessionCookie || strings.HasPrefix(name, sessionCookie+"_")
+}
+
+// sessionToken returns the token of the session a request belongs to: that of the cookie which the
+// key in the header was made for. (The cookies of the dashboard's other addresses come along, and a
+// site under the same domain can hand the browser one more. None of them fits the key, so they are
+// passed over.)
+func (s *Server) sessionToken(r *http.Request) (string, bool) {
+	key := []byte(r.Header.Get(dashboardHeader))
+	if len(key) == 0 {
+		return "", false
+	}
+	for _, c := range r.Cookies() {
+		if isSessionCookie(c.Name) && hmac.Equal(key, []byte(s.sessionKey(c.Value))) {
+			return c.Value, true
+		}
+	}
+	return "", false
+}
+
+// hasSessionCookie reports whether a request carries a session cookie at all.
+func hasSessionCookie(r *http.Request) bool {
+	for _, c := range r.Cookies() {
+		if isSessionCookie(c.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// startSession signs the browser in and returns the key of the new session.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) (string, error) {
 	tok := store.RandomHex(32)
 	if err := s.Store.CreateSession(hashToken(tok), u.ID, sessionTTL); err != nil {
-		return err
+		return "", err
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
+		Name: sessionCookieName(r), Value: tok, Path: "/", HttpOnly: true,
 		Secure: secureRequest(r), SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds()),
 	})
-	return nil
+	return s.sessionKey(tok), nil
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		s.Store.DeleteSession(hashToken(c.Value))
+	// like everything else, ending a session takes its key: the cookie alone ends nothing
+	if tok, found := s.sessionToken(r); found {
+		s.Store.DeleteSession(hashToken(tok))
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName(r), Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: secureRequest(r)})
 	writeJSON(w, 200, ok)
 }
 
@@ -333,8 +420,8 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, u *store
 	}
 	// whoever else is signed in with the old password is signed out
 	keep := ""
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		keep = hashToken(c.Value)
+	if tok, found := s.sessionToken(r); found {
+		keep = hashToken(tok)
 	}
 	s.Store.DeleteUserSessions(u.ID, keep)
 	s.Store.Audit(u.Email, "change password", u.Email)

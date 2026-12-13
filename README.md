@@ -27,7 +27,8 @@ Linux box.
   is up (and passes the optional HTTP health check). Then it takes over and the old one is stopped. A
   version that never becomes healthy is removed without anyone having seen it. The cases with a short
   interruption are listed under [How a deploy replaces a running app](#how-a-deploy-replaces-a-running-app).
-- **Rollbacks**: redeploy any of the last *N* built images with one click.
+- **Rollbacks**: put an earlier build back with one click. The builds of an application's last three
+  versions are kept (a setting); an older version is built again from its commit.
 - **Push-to-deploy**: GitHub webhooks (HMAC-verified), GitLab webhooks (token) or a generic deploy URL for
   any CI. Branch filtering is built in.
 - **Databases**: PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey. Credentials are generated for you,
@@ -55,7 +56,8 @@ Linux box.
    ```bash
    brew install --cask orbstack
    ```
-   Open it once so it starts the engine and enable *Start at login*. Docker Desktop and Colima work too.
+   Open it once so it starts the engine and enable *Start at login*. Docker Desktop works too, and so does
+   Colima with two extra steps (see [Colima](#colima)).
 2. **Install GET.host** from a checkout of this repo. The installer builds the binary (it installs Go with
    Homebrew when Go is missing) and registers a launchd agent:
    ```bash
@@ -79,6 +81,30 @@ Linux box.
    only in a browser on the Mac itself (and not in Safari before macOS 26). A wildcard domain of your own
    (see below) avoids both.
 
+### Colima
+
+Homebrew puts Docker's `compose` and `buildx` plugins where Docker does not look for them. Link them once:
+
+```bash
+brew install colima docker docker-compose docker-buildx
+```
+```bash
+mkdir -p ~/.docker/cli-plugins
+```
+```bash
+ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose
+```
+```bash
+ln -sfn "$(brew --prefix)/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
+```
+```bash
+colima start --vm-type vz --cpu 4 --memory 8
+```
+
+Colima shares only your home folder with its containers. GET.host keeps its files in `~/.gethost`, so that
+works as installed. A data directory anywhere else (an external disk, say) has to be listed under `mounts`
+in Colima's configuration first; **Start proxy** notices when the folder does not arrive and says so.
+
 ### Always-on checklist
 
 | Setting | How |
@@ -95,6 +121,10 @@ Linux box.
 The M4 Pro builds native **arm64** images. If you deploy those images to an x86 server, set the app's
 *Platform* to `linux/amd64` (built under emulation, so slower) or build on that server instead.
 
+To keep the data somewhere else, run the installer as `GETHOST_HOME=/path/to/folder ./scripts/install-macos.sh`.
+The folder's name may contain spaces, but none of `: " \ % $ & < >`, and Docker has to be able to share it
+with containers (Docker Desktop: *Settings → Resources → File sharing*).
+
 Uninstall with `./scripts/uninstall-macos.sh`. Your data in `~/.gethost` and your containers are left alone.
 
 ## Install on Linux
@@ -107,11 +137,15 @@ This installs Docker if it's missing, then sets up a systemd service with data i
 1.26 or newer has to be installed (https://go.dev/dl/). You can also run `docker compose up -d` with the
 included `docker-compose.yml`, which needs no Go on the server.
 
+Services and compose apps need the Docker Compose plugin, version 2.20 (mid-2023) or newer, and builds
+work best with the Buildx plugin. **Validate** on a server's page shows both.
+
 ## Upgrading
 
 Pull the new version and run the installer again (`./scripts/install-macos.sh`, or
 `sudo ./scripts/install-linux.sh`). It replaces the binary and restarts GET.host; deployments that are
-running at that moment are cancelled, apps keep running.
+running at that moment are cancelled, apps keep running. After some upgrades the dashboard asks you to sign
+in again; reload a dashboard page that was open during the upgrade if it keeps asking.
 
 GET.host does not change a proxy that is running. When a version starts the proxy differently, restart it
 once from the server's page (**Start proxy**); apps on that server are unreachable for a few seconds.
@@ -148,7 +182,12 @@ What to know:
   signal keeps answering next to the new version for 15 seconds and is then killed; requests it is working
   on at that moment fail.
 - A request that reaches the old container in the instant it closes can be lost, because the proxy does not
-  send a request twice. In load tests this was about one request in tens of thousands.
+  send a request twice. In load tests with 400 requests per second, between none and two requests per deploy
+  were answered with a 502 for that reason.
+- **All this is about requests that come through the proxy.** A container that calls the app by its
+  internal name `gh-<uuid>` reaches both versions while they run side by side, the new one from the moment
+  it starts. For an app that is called that way and must not answer before it is ready, choose *Always stop
+  the old version first*.
 - **Some deploys stop the old version first**, with a short interruption: apps with volumes or host port
   mappings (two copies must not share them), deploys that change the app's port, and apps set to *Always
   stop the old version first*. If the new version then fails, the old container is started again.
@@ -224,6 +263,21 @@ Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASS
 
 ## Good to know
 
+- **Rolling back** puts a build back exactly as it was built. The deployment list offers *Roll back* for
+  the builds that are still on the server (the last three versions, see *Images kept for rollback* in the
+  application's settings) and *Build again* for older ones: that builds the same commit anew, with today's
+  base images and variables. Applications that run a registry image go back to the exact image they ran
+  (by its digest), compose apps to the commit.
+- **Push-to-deploy builds the newest commit.** A webhook starts a deployment of whatever the branch points
+  to when the deployment runs, not of the commit the event names: events that arrive late or twice never
+  put an older commit back. Of several pushes that arrive while a deployment runs, only the last is built.
+- **Git on the server.** Repositories are fetched by the server's own git, with the token or deploy key
+  you gave GET.host and nothing else: the credential helpers of the machine (on a Mac, the keychain) are
+  not asked, and no window asks for a password. On a Mac, git comes with Apple's command line tools
+  (`xcode-select --install`) or with Homebrew.
+- **Git LFS.** Files kept in Git LFS arrive with their content when git-lfs is set up on the server
+  (macOS: `brew install git-lfs`, then `git lfs install` once). Without it, git checks out small pointer
+  files in their place; the deployment log warns when that happens.
 - **Forgot the password?** On the machine that runs GET.host:
   ```bash
   ~/.gethost/bin/gethost reset-password you@example.com 'new-password'
@@ -248,13 +302,16 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/resourc
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/deployments/<deployment-uuid>
 ```
 
+Scripts use tokens. The dashboard's own session is a cookie plus a key that only the page holds, so the
+cookie alone opens nothing. To download a backup with a token: `GET /api/backups/{uuid}/download`.
+
 Main routes:
 
 - `GET/POST /api/projects`, `POST /api/environments/{uuid}/resources`
 - `GET/PUT/DELETE /api/resources/{uuid}`
 - `POST /api/resources/{uuid}/deploy|start|stop|restart`
 - `GET/PUT /api/resources/{uuid}/env`, `GET /api/resources/{uuid}/logs`
-- `GET /api/resources/{uuid}/deployments`, `POST /api/deployments/{uuid}/rollback|cancel`
+- `GET /api/resources/{uuid}/deployments` (each with `can_roll_back`), `POST /api/deployments/{uuid}/rollback|cancel`
 - `GET/POST /api/resources/{uuid}/backups`, `POST /api/backups/{uuid}/restore`
 - `GET/POST /api/servers`, `POST /api/servers/{uuid}/validate|proxy/start|proxy/stop`
 
@@ -284,14 +341,25 @@ embedded).
 - Everyone with a login can deploy to every server. Host port mappings and host-path volumes give root-level
   access to that server, so only invite people you trust. Only admins can manage users and instance
   settings.
-- Passwords use bcrypt. Sessions and API tokens are stored hashed. Cookie-authenticated writes require a
-  custom header (CSRF protection), and so do signing in and the first-run setup. Failed sign-ins are limited per address and per browser, so strangers
-  guessing passwords cannot lock you out.
+- Passwords use bcrypt. Sessions and API tokens are stored hashed. A session is a cookie plus a key that
+  only the dashboard page holds and sends in a header: a request that brings the cookie alone — from another
+  site, or from an application that is served under the same host name — is refused. Signing in and the
+  first-run setup need a custom header as well. Failed sign-ins are limited per address and per browser, so
+  strangers guessing passwords cannot lock you out.
+- No application can be given the host name the dashboard is served on, and the dashboard cannot be moved
+  to the host name of an application. The proxy sends everything under the dashboard's name to the
+  dashboard, before any other route.
+- Every address of the dashboard is signed in to by itself: `https://paas.example.com` through the proxy
+  and `http://paas.example.com:8000` directly are two sessions that do not disturb each other.
+- Backups are downloaded through a link that works for one minute.
 - Secrets are masked in deployment logs. Env files are written with mode 0600 and deleted right after the
   container has been created.
 - SSH host keys are pinned on first connect (trust on first use). A server that presents another key later
   is refused.
 - The proxy asks only Docker where the containers it serves are, never the DNS servers of your network.
+  It takes its rules only from containers GET.host marked for it. An image that brings proxy rules of its
+  own (labels) is not given a domain. A compose file is your configuration: it may carry such labels, and
+  it can do whatever Docker allows (host paths, host ports).
 - GET.host runs `docker` as the account it is installed under. Use it on machines and networks you trust.
 
 ## Credits

@@ -42,6 +42,34 @@ type ComposeService struct {
 	Networks    map[string]json.RawMessage `json:"networks"`
 	Logging     json.RawMessage            `json:"logging"`
 	Build       json.RawMessage            `json:"build"`
+	Labels      LabelNames                 `json:"labels"`
+	PullPolicy  string                     `json:"pull_policy"`
+}
+
+// LabelNames are the names of the labels that a compose file gives the containers of a service.
+// Resolved, they are a mapping from name to value; a list of "name=value" is read as well.
+type LabelNames map[string]bool
+
+func (l *LabelNames) UnmarshalJSON(raw []byte) error {
+	names := LabelNames{}
+	var mapping map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &mapping); err == nil {
+		for name := range mapping {
+			names[name] = true
+		}
+		*l = names
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("the labels of a service are neither a mapping nor a list")
+	}
+	for _, item := range list {
+		name, _, _ := strings.Cut(item, "=")
+		names[name] = true
+	}
+	*l = names
+	return nil
 }
 
 // ComposeModel is the output of `docker compose config --format json`.
@@ -136,6 +164,34 @@ func (s ComposeService) builds() bool {
 	return len(s.Build) > 0 && string(s.Build) != "null"
 }
 
+// BuildLabels are the names of the labels that the build section of a service gives the image that
+// compose builds for it. An image built from that section has them with the values of the compose
+// file, whatever its Dockerfile says.
+func (s ComposeService) BuildLabels() LabelNames {
+	var build struct {
+		Labels LabelNames `json:"labels"`
+	}
+	if json.Unmarshal(s.Build, &build) != nil {
+		return nil // no build section, or labels of a kind nobody writes
+	}
+	return build.Labels
+}
+
+// PullsOverBuild reports whether compose may fetch the image of a service from a registry although
+// it has just built it: a service with a build section and an image name does, when its pull policy
+// asks for a pull whatever is on the server (always, refresh, daily and the like). Its containers
+// then run what the registry holds under the name, not the build.
+func (s ComposeService) PullsOverBuild() bool {
+	if s.Image == "" || !s.builds() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(s.PullPolicy)) {
+	case "", "missing", "if_not_present", "never", "build":
+		return false
+	}
+	return true
+}
+
 // ImageNames returns the names under which the image of a service can be on the server before the
 // service has containers: the name the compose file gives it or, for an image compose builds without
 // one, the names compose makes up — project-service, and project_service before 2022. The first
@@ -175,11 +231,16 @@ func AttachMain(uuid, service string) string {
 		join(Network, ContainerName(uuid)) + join(IngressNetwork, LiveAlias(uuid)) + "done"
 }
 
-// MainImageLabels prints the labels of the image behind each container of a compose project's main
-// service, as JSON, one line per container. It works on containers that were created but not started.
-func MainImageLabels(uuid, service string) string {
+// MainContainerLabels prints the labels of each container of a compose project's main service, as
+// JSON, one line per container: the labels of its image together with the ones it was created with,
+// which is what the proxy reads. It works on containers that were created but not started.
+//
+// The containers are asked, not their images: a container can outlive its image. Where Docker keeps
+// images in containerd's store, building an image again that has not changed gives it a new id and
+// drops the old one, while compose rightly keeps the container.
+func MainContainerLabels(uuid, service string) string {
 	return fmt.Sprintf(`for c in $(docker ps -aq --filter %s --filter %s --filter label=com.docker.compose.oneoff=False); do `+
-		`i=$(docker inspect -f '{{.Image}}' "$c") && docker image inspect -f '{{json .Config.Labels}}' "$i" || exit 1; done`,
+		`docker inspect -f '{{json .Config.Labels}}' "$c" || exit 1; done`,
 		q("label="+ComposeProjectLabel+"="+ContainerName(uuid)), q("label="+ComposeServiceLabel+"="+service))
 }
 

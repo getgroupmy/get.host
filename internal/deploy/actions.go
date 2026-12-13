@@ -160,6 +160,7 @@ type ServerCheck struct {
 	Reachable     bool   `json:"reachable"`
 	DockerVersion string `json:"docker_version"`
 	Compose       string `json:"compose_version"`
+	Buildx        string `json:"buildx_version"`
 	OS            string `json:"os"`
 	Arch          string `json:"arch"`
 	Git           bool   `json:"git"`
@@ -198,7 +199,15 @@ func (e *Engine) CheckServer(parent context.Context, sv *store.Server) ServerChe
 		res.DockerVersion = ""
 	}
 	res.Compose, _ = ex.Output(ctx, "docker compose version --short 2>/dev/null")
-	res.Git = ex.Run(ctx, "command -v git >/dev/null", nil) == nil
+	// "github.com/docker/buildx v0.20.1 8e5d…": without the plugin Docker builds with its old builder
+	if out, err := ex.Output(ctx, "docker buildx version 2>/dev/null"); err == nil {
+		if f := strings.Fields(out); len(f) >= 2 {
+			res.Buildx = f[1]
+		} else {
+			res.Buildx = out
+		}
+	}
+	res.Git = ex.Run(ctx, docker.HasGit, nil) == nil
 	res.Nixpacks = ex.Run(ctx, "command -v nixpacks >/dev/null", nil) == nil
 	st, _ := ex.Output(ctx, docker.ProxyState())
 	res.ProxyRunning = st == "running"
@@ -248,7 +257,14 @@ func (e *Engine) InstallDocker(ctx context.Context, sv *store.Server, w io.Write
 		fmt.Fprintln(w, "On macOS install a Docker runtime yourself, then click Validate:")
 		fmt.Fprintln(w, "  brew install --cask orbstack        # recommended on Apple silicon")
 		fmt.Fprintln(w, "  # or Docker Desktop: brew install --cask docker")
-		fmt.Fprintln(w, "  # or Colima: brew install colima docker docker-compose && colima start --arch aarch64 --vm-type vz")
+		fmt.Fprintln(w, "  # or Colima, with Docker's command line tools from Homebrew:")
+		fmt.Fprintln(w, "  brew install colima docker docker-compose docker-buildx")
+		fmt.Fprintln(w, "  # Docker looks for its plugins in ~/.docker/cli-plugins, not where Homebrew puts them:")
+		fmt.Fprintln(w, "  mkdir -p ~/.docker/cli-plugins")
+		fmt.Fprintln(w, `  ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose`)
+		fmt.Fprintln(w, `  ln -sfn "$(brew --prefix)/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx`)
+		fmt.Fprintln(w, "  colima start --vm-type vz --cpu 4 --memory 8   # its defaults, 2 CPUs and 2 GB, are small for builds")
+		fmt.Fprintln(w, "  # Colima shares only your home folder with its containers: keep GET.host's data there.")
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
@@ -329,15 +345,28 @@ func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomai
 		return fmt.Errorf("could not start the proxy: %s", firstLine(lastLine(out), err))
 	}
 	// a wrong flag or a missing socket makes Traefik exit right away: look again before reporting success
-	sleep(ctx, 2*time.Second)
+	sleep(ctx, proxySettle)
 	if st, _ := ex.Output(ctx, docker.ProxyState()); st != "running" {
 		logs, _ := ex.Output(ctx, "docker logs --tail 15 "+docker.ProxyContainer+" 2>&1")
 		e.Store.SetProxyStatus(sv.ID, "stopped")
 		return fmt.Errorf("the proxy stopped right after starting: %s", logs)
 	}
+	// It runs — but does it see its folder? See docker.ProxySeesFolder for when it does not.
+	if seen, err := ex.Output(ctx, docker.ProxySeesFolder()); err == nil && seen == "no" {
+		ex.Run(ctx, docker.StopProxy()+" >/dev/null 2>&1", nil)
+		e.Store.SetProxyStatus(sv.ID, "stopped")
+		return fmt.Errorf("Docker hands the folder %s to its containers empty or unreadable: the proxy would never see what GET.host writes there, "+
+			"and compose projects would find the folders they mount empty. "+
+			"On a Mac, share the folder with Docker's virtual machine (Colima shares only your home folder unless its configuration lists more under “mounts”; "+
+			"Docker Desktop: Settings → Resources → File sharing) or keep GET.host's data in your home folder. "+
+			"If GET.host itself runs in a container, mount its data directory at the same path as on the host. The proxy was stopped again", dyn)
+	}
 	e.Store.SetProxyStatus(sv.ID, "running")
 	return nil
 }
+
+// proxySettle is how long a proxy that was just started is left alone before it is looked at.
+var proxySettle = 2 * time.Second
 
 func lastLine(s string) string {
 	s = strings.TrimSpace(s)

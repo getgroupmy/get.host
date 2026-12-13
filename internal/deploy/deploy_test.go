@@ -26,6 +26,7 @@ type fakeExec struct {
 	cmds   []string
 	files  map[string]string
 	handle func(ctx context.Context, cmd string) (string, error)
+	base   string // the folder GET.host works in on this server ("" for /srv/gethost)
 }
 
 func (f *fakeExec) Run(ctx context.Context, cmd string, out io.Writer) error {
@@ -64,7 +65,13 @@ func (f *fakeExec) WriteFile(_ context.Context, p string, content []byte, _ os.F
 }
 
 func (f *fakeExec) OS(context.Context) string { return "linux" }
-func (f *fakeExec) BaseDir() string           { return "/srv/gethost" }
+
+func (f *fakeExec) BaseDir() string {
+	if f.base != "" {
+		return f.base
+	}
+	return "/srv/gethost"
+}
 
 func (f *fakeExec) ran(substr string) bool {
 	f.mu.Lock()
@@ -697,6 +704,16 @@ func TestAreaDir(t *testing.T) {
 			t.Errorf("areaDir(%q, %q) = %q, want an error", bad[0], bad[1], got)
 		}
 	}
+	// A data directory may have a name with spaces and apostrophes in it (a Mac's folders often do) …
+	if got, err := areaDir("/Users/me/GET host's data", "apps", "abc"); err != nil || got != "/Users/me/GET host's data/apps/abc" {
+		t.Errorf("%q %v", got, err)
+	}
+	// … but not one that Docker's -v, a compose file or ssh would read as something else.
+	for _, base := range []string{"/srv/a:b", `/srv/a"b`, `/srv/a\b`, "/srv/50%", "/srv/$HOME", "/srv/a\nb", "/srv/a\tb"} {
+		if got, err := areaDir(base, "apps", "abc"); err == nil {
+			t.Errorf("areaDir(%q) = %q, want an error", base, got)
+		}
+	}
 }
 
 func TestGeneratedDockerfile(t *testing.T) {
@@ -735,6 +752,11 @@ func TestGeneratedDockerfile(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(ignore, ","), ".env") {
 		t.Errorf("a plain static site must not publish .env: %v", ignore)
+	}
+	// Docker's old builder (no buildx plugin) knows no ignore file next to a Dockerfile: what must not
+	// be published is removed in the image as well, name by name.
+	if want := "RUN cd /usr/share/nginx/html && rm -rf " + strings.Join(ignore, " ") + "\n"; !strings.HasSuffix(df, want) || len(ignore) < 5 {
+		t.Errorf("plain static site: the ignored names are not removed in the image:\n%s", df)
 	}
 
 	df, _ = generatedDockerfile("node", &docker.AppConfig{Port: 8080}, []string{"NPM_TOKEN"})

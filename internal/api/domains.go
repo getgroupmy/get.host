@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -276,10 +277,78 @@ func resourceDomains(res *store.Resource) []string {
 	return nil
 }
 
-// domainConflict reports whether one of the domains is already taken on a server: by another
-// resource (selfID is the one being saved) or, with dashboard set, by GET.host's own dashboard.
-// Two routes for the same host and path would take requests from each other at random.
-func (s *Server) domainConflict(domains []string, serverID, selfID int64, dashboard bool) error {
+// domainHost is the host name of a domain, in lower case and without scheme, port or path.
+func domainHost(d string) string { return docker.DomainHost(d) }
+
+// dashboardHost is the host name of the dashboard's own domain, or "" where it has none.
+func (s *Server) dashboardHost() string {
+	inst := s.Store.Setting("instance_domain", "")
+	if inst == "" {
+		return ""
+	}
+	return domainHost(inst)
+}
+
+// LogSharedDashboardName says in the log which resources have a domain under the dashboard's host
+// name. Nothing can be saved that way; an installation that is older than that rule may hold one,
+// and the proxy then sends its requests to the dashboard (see docker.InstanceRoute).
+func (s *Server) LogSharedDashboardName() {
+	host := s.dashboardHost()
+	if host == "" {
+		return
+	}
+	resources, err := s.Store.AllResources()
+	if err != nil {
+		return
+	}
+	for i := range resources {
+		for _, d := range resourceDomains(&resources[i]) {
+			if domainHost(d) == host {
+				log.Printf("WARNING: the %s “%s” has the address %s, under the host name of the dashboard (%s). The proxy sends "+
+					"everything under that name to the dashboard: give the %s another address.",
+					resources[i].Kind, resources[i].Name, d, host, resources[i].Kind)
+			}
+		}
+	}
+}
+
+// onDashboardHost refuses domains under the host name of the dashboard, on whatever server, port or
+// path. To a browser, everything under one name belongs together: a page that an application
+// serves there could use the dashboard as whoever is signed in to it.
+func (s *Server) onDashboardHost(domains []string) error {
+	host := s.dashboardHost()
+	if host == "" {
+		return nil
+	}
+	for _, d := range domains {
+		if domainHost(d) == host {
+			return fmt.Errorf("%s is under the name of the GET.host dashboard (%s), which nothing else can share: "+
+				"a page served there could use the dashboard as whoever is signed in — pick another host name", d, host)
+		}
+	}
+	return nil
+}
+
+// hostInUse names the resource that has a domain under a host name, on any server.
+func (s *Server) hostInUse(host string) (*store.Resource, string, error) {
+	resources, err := s.Store.AllResources()
+	if err != nil {
+		return nil, "", err
+	}
+	for i := range resources {
+		for _, d := range resourceDomains(&resources[i]) {
+			if domainHost(d) == host {
+				return &resources[i], d, nil
+			}
+		}
+	}
+	return nil, "", nil
+}
+
+// domainConflict reports whether one of the domains is already taken: by another resource on the
+// server (selfID is the one being saved), where two routes for the same host and path would take
+// requests from each other at random, or by GET.host's own dashboard.
+func (s *Server) domainConflict(domains []string, serverID, selfID int64) error {
 	if len(domains) == 0 {
 		return nil
 	}
@@ -291,12 +360,8 @@ func (s *Server) domainConflict(domains []string, serverID, selfID int64, dashbo
 		}
 		want[k] = d
 	}
-	if dashboard {
-		if inst := s.Store.Setting("instance_domain", ""); inst != "" {
-			if d, taken := want[docker.DomainKey(docker.NormalizeDomain(inst))]; taken {
-				return fmt.Errorf("%s is the address of the GET.host dashboard", d)
-			}
-		}
+	if err := s.onDashboardHost(domains); err != nil {
+		return err
 	}
 	resources, err := s.Store.ResourcesByServer(serverID)
 	if err != nil {

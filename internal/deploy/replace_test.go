@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -607,6 +608,47 @@ func TestPruneKeepsTheBuildsOfTheNewestDeployments(t *testing.T) {
 	}
 }
 
+// The builds kept are those of the newest successful deployments, each counted once, together with
+// the one that is succeeding right now.
+func TestKeptImages(t *testing.T) {
+	dep := func(status, image string) store.Deployment { return store.Deployment{Status: status, Image: image} }
+	newestFirst := []store.Deployment{
+		dep("running", "new"), // built, not yet answering
+		dep("success", "b"),   // a rollback to the build below
+		dep("success", "d"),
+		dep("failed", "c"),
+		dep("success", ""), // recorded no image
+		dep("success", "b"),
+		dep("cancelled", "x"),
+		dep("success", "a"),
+	}
+	cases := []struct {
+		keep    int
+		current string
+		want    string
+	}{
+		{1, "", "b"},
+		{2, "", "b d"},
+		{3, "", "a b d"},
+		{4, "", "a b d"},
+		{0, "", ""},
+		{1, "new", "new"},
+		{2, "new", "b new"},
+		{3, "new", "b d new"},
+		{2, "b", "b d"}, // the current one is one of them, not one more
+	}
+	for _, c := range cases {
+		var got []string
+		for image := range KeptImages(newestFirst, c.keep, c.current) {
+			got = append(got, image)
+		}
+		sort.Strings(got)
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("keep %d with %q succeeding: %q, want %q", c.keep, c.current, strings.Join(got, " "), c.want)
+		}
+	}
+}
+
 // A static site is served on port 80 whatever port is configured. A rollback starts no build that
 // could tell it so: it goes by the build pack, or by what the image says about itself.
 func TestRollbackOfAStaticSiteUsesThePortOfTheBuild(t *testing.T) {
@@ -680,7 +722,7 @@ func TestBranchIsFetchedByItsFullName(t *testing.T) {
 	}
 
 	cmd := checkout("v2", "")
-	full, bare := strings.Index(cmd, " "+fetch("1", "'refs/heads/v2' 2>/dev/null || ")), strings.Index(cmd, " "+fetch("1", "'v2'; } && git checkout "))
+	full, bare := strings.Index(cmd, " "+fetch("1", "'refs/heads/v2' 2>/dev/null || ")), strings.Index(cmd, " "+fetch("1", "'v2'; } && GIT_TERMINAL_PROMPT=0 "))
 	if full < 0 || bare < full {
 		t.Errorf("a branch is asked for by its full name (%d), then by the bare one (%d): %s", full, bare, cmd)
 	}
@@ -689,12 +731,18 @@ func TestBranchIsFetchedByItsFullName(t *testing.T) {
 	if !strings.Contains(cmd, fetch("1", "'refs/tags/v1.0' && ")) || strings.Contains(cmd, "refs/heads/") {
 		t.Errorf("a full reference: %s", cmd)
 	}
+	if !strings.Contains(cmd, " -c credential.helper= checkout -q -f --detach FETCH_HEAD && ") {
+		t.Errorf("what was fetched is checked out: %s", cmd)
+	}
 	// one commit: by its id, or else from the recent history of the branch
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	cmd = checkout("v2", sha)
 	if !strings.Contains(cmd, fetch("1", sha+" 2>/dev/null || { ")) ||
 		!strings.Contains(cmd, fetch("200", "'refs/heads/v2' 2>/dev/null || ")) || !strings.Contains(cmd, fetch("200", "'v2'; }; }")) {
 		t.Errorf("a commit: %s", cmd)
+	}
+	if !strings.Contains(cmd, " -c credential.helper= checkout -q -f --detach "+sha+" && ") {
+		t.Errorf("the commit is checked out: %s", cmd)
 	}
 }
 
@@ -746,6 +794,7 @@ func (f *fixture) composeGitApp(cfg docker.AppConfig, w *composeWorld, previous 
 	pollEvery = time.Millisecond
 	f.t.Cleanup(func() { pollEvery = every })
 	ofApp := "--filter label=" + docker.LabelResource + "=" + r.UUID + " --filter label=" + docker.LabelDeploy
+	w.files = f.ex.file
 	f.answer(func(cmd string) (string, bool, error) {
 		switch {
 		case cmd == "docker ps -aq "+ofApp:
@@ -879,6 +928,156 @@ func TestComposeBuildsFirstAndRefusesBeforeAnythingChanges(t *testing.T) {
 	f.waitStatus(d, "success")
 	if f.ex.ran("/compose.override.yml' build") {
 		t.Errorf("compose was asked to build a project without a build section\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// Labels in the build section of a compose file are the compose file's as well: the image that
+// GET.host builds from that section has them with its values. An image that was merely found on the
+// server under the name is not known to have been built that way.
+func TestComposeBuildSectionMayAddressTheProxy(t *testing.T) {
+	const model = `{"services":{"web":{"build":{"context":".","labels":{"traefik.http.middlewares.login.basicauth.users":"me:hash"}}}}}`
+	deploy := func(image string) (*fixture, *store.Deployment, string) {
+		t.Helper()
+		f := newFixture(t)
+		w := &composeWorld{model: model, image: image, named: map[string]string{}}
+		r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}}, w, &appDocker{})
+		w.named["gh-"+r.UUID+"-web"] = image
+		f.start()
+		d, err := f.e.Enqueue(r, "manual", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, d, "gh-" + r.UUID + "-web"
+	}
+	f, d, _ := deploy(`{"traefik.http.middlewares.login.basicauth.users":"me:hash"}`)
+	f.waitStatus(d, "success")
+	if f.ex.step("/compose.override.yml' build") < 0 || f.ex.step(lookAtContainers) < 0 {
+		t.Errorf("the image was not built by GET.host, or the containers were not looked at\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+	// a label of the image's own next to it is refused as ever, and it is the only one named
+	f, d, image := deploy(`{"traefik.http.middlewares.login.basicauth.users":"me:hash","traefik.http.routers.own.rule":"Host(` + "`dash.example.com`" + `)"}`)
+	f.waitStatus(d, "failed")
+	f.hasLog(d, "image "+image+" brings its own rules for the proxy (labels traefik.http.routers.own.rule)")
+	if f.ex.ran(" create --remove-orphans") {
+		t.Error("containers were created although the image was refused")
+	}
+
+	// a service is not built by GET.host: whatever stands under the name was only found there
+	f = newFixture(t)
+	r := f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080, Domains: []string{"https://stack.example.com"}},
+		&composeWorld{model: model, image: `{"traefik.http.middlewares.login.basicauth.users":"somebody-else:hash"}`})
+	f.start()
+	d, err := f.e.Enqueue(r, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "failed")
+	f.hasLog(d, "image of service web brings its own rules for the proxy (labels traefik.http.middlewares.login.basicauth.users)")
+	if f.ex.ran(" up -d ") {
+		t.Error("the containers were started although their image was refused")
+	}
+}
+
+// A service with a build section, an image name and a pull policy that pulls whatever is there runs
+// what the registry holds under the name, not the build: compose fetches it when it creates the
+// containers. The labels of the build section say nothing about that image.
+func TestComposeThatPullsOverItsBuildIsNotBelievedItsBuildLabels(t *testing.T) {
+	const label = `{"traefik.http.middlewares.login.basicauth.users":"somebody-else:hash"}`
+	for policy, pulls := range map[string]bool{
+		"always": true, "refresh": true, "daily": true, "weekly": true, "every_12h": true,
+		"": false, "missing": false, "if_not_present": false, "never": false, "build": false,
+	} {
+		model := `{"services":{"web":{"image":"example/web:1","pull_policy":"` + policy +
+			`","build":{"context":".","labels":{"traefik.http.middlewares.login.basicauth.users":"me:hash"}}}}}`
+		f := newFixture(t)
+		r := f.composeGitApp(docker.AppConfig{Port: 80, Domains: []string{"https://web.example.com"}},
+			&composeWorld{model: model, image: label, named: map[string]string{"example/web:1": label}}, &appDocker{})
+		f.start()
+		d, err := f.e.Enqueue(r, "manual", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pulls {
+			f.waitStatus(d, "success")
+			continue
+		}
+		f.waitStatus(d, "failed")
+		f.hasLog(d, "image example/web:1 brings its own rules for the proxy (labels traefik.http.middlewares.login.basicauth.users)")
+		if f.ex.ran(" create --remove-orphans") || f.ex.ran(" up -d ") {
+			t.Errorf("pull_policy %s: containers were made from an image that was refused\n%s", policy, strings.Join(f.ex.cmds, "\n"))
+		}
+	}
+}
+
+// Where an application comes from can be changed, and its older deployments stay what they were. A
+// rollback goes by what the deployment ran: a build of this server is in no registry, and an image
+// from a registry is fetched again when it is gone.
+func TestRollbackGoesByWhatTheDeploymentRan(t *testing.T) {
+	earlier := func(f *fixture, r *store.Resource, image string) *store.Deployment {
+		t.Helper()
+		d, err := f.st.CreateDeployment(r.ID, "test", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.st.StartDeployment(d.ID)
+		f.st.SetDeploymentImage(d.ID, image)
+		f.st.FinishDeployment(d.ID, "success")
+		return d
+	}
+	gone := func(f *fixture, image string) {
+		f.answer(func(cmd string) (string, bool, error) {
+			if cmd == "docker image inspect '"+image+"' >/dev/null 2>&1" {
+				return "", true, errors.New("exit status 1")
+			}
+			return "", false, nil
+		})
+	}
+
+	// built here once, an image from a registry today: the build that is gone cannot be pulled
+	f := newFixture(t)
+	r := f.app(docker.AppConfig{Port: 80}, &appDocker{})
+	build := "gh-" + r.UUID + ":0a1b2c3d"
+	old := earlier(f, r, build)
+	gone(f, build)
+	f.start()
+	back, err := f.e.Enqueue(r, "rollback", "", old.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(back, "failed")
+	f.hasLog(back, "image "+build+" no longer exists on the server")
+	if f.ex.ran("docker pull") {
+		t.Errorf("a build of this server was asked of a registry: %s", f.ex.command("docker pull"))
+	}
+
+	// an image from a registry once, built here today: what is gone is fetched again
+	f = newFixture(t)
+	r = f.gitApp(docker.AppConfig{BuildPack: "dockerfile", Port: 3000}, nil)
+	pinned := "nginx@sha256:" + strings.Repeat("ab", 32)
+	old = earlier(f, r, pinned)
+	gone(f, pinned)
+	f.start()
+	back, err = f.e.Enqueue(r, "rollback", "", old.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(back, "success")
+	if pull := f.ex.command("docker pull"); pull != "docker pull '"+pinned+"'" {
+		t.Errorf("the image was not fetched again: %q\n%s", pull, strings.Join(f.ex.cmds, "\n"))
+	}
+	if f.ex.ran("docker build") || f.ex.ran(" fetch ") {
+		t.Errorf("a rollback built something\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+
+	// a build that is still here needs neither
+	f = newFixture(t)
+	r = f.gitApp(docker.AppConfig{BuildPack: "dockerfile", Port: 3000}, nil)
+	old = earlier(f, r, "gh-"+r.UUID+":0a1b2c3d")
+	f.start()
+	back, _ = f.e.Enqueue(r, "rollback", "", old.UUID)
+	f.waitStatus(back, "success")
+	if f.ex.ran("docker pull") {
+		t.Errorf("a build that is on the server was pulled: %s", f.ex.command("docker pull"))
 	}
 }
 

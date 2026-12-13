@@ -330,3 +330,41 @@ func TestBackupRecordGoesOnlyWithItsFile(t *testing.T) {
 		t.Errorf("the file was not removed where it lies: %v", f.ex.cmds)
 	}
 }
+
+// What Validate reports about the tools of a server.
+func TestCheckServerReportsTheBuildTools(t *testing.T) {
+	f := newFixture(t)
+	sv, err := f.st.ServerByID(f.db.ServerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	world := map[string]string{
+		"uname -sm": "Darwin arm64",
+		"docker version --format '{{.Server.Version}}'": "29.1.2",
+		"docker compose version --short 2>/dev/null":    "5.7.1",
+		"docker buildx version 2>/dev/null":             "github.com/docker/buildx v0.39.0 0a1b2c3d",
+		docker.HasGit:                                   "",
+	}
+	f.ex.mu.Lock()
+	f.ex.handle = func(_ context.Context, cmd string) (string, error) {
+		if out, ok := world[cmd]; ok {
+			return out + "\n", nil
+		}
+		return "", errors.New("exit status 127")
+	}
+	f.ex.mu.Unlock()
+	res := f.e.CheckServer(context.Background(), sv)
+	if res.OS != "Darwin" || res.Arch != "arm64" || res.DockerVersion != "29.1.2" || res.Compose != "5.7.1" || res.Buildx != "v0.39.0" || !res.Git || res.Nixpacks || res.Error != "" {
+		t.Errorf("%+v", res)
+	}
+	// a Mac whose git is only Apple's stand-in (HasGit fails), and a Docker without the buildx plugin
+	delete(world, docker.HasGit)
+	delete(world, "docker buildx version 2>/dev/null")
+	res = f.e.CheckServer(context.Background(), sv)
+	if res.Git || res.Buildx != "" || res.DockerVersion != "29.1.2" || res.Error != "" {
+		t.Errorf("%+v", res)
+	}
+	if f.ex.ran("command -v git") && !f.ex.ran(docker.HasGit) {
+		t.Error("git is looked for by name only: on a Mac that finds Apple's stand-in, which opens an installer window")
+	}
+}

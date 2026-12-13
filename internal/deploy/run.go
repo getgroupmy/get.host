@@ -40,6 +40,9 @@ func areaDir(base, area, name string) (string, error) {
 	if !path.IsAbs(base) || path.Clean(base) == "/" || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\ \t\r\n") {
 		return "", fmt.Errorf("refusing to work in %q/%s/%q", base, area, name)
 	}
+	if err := docker.UsableDir(path.Join(base, name)); err != nil {
+		return "", err
+	}
 	return path.Join(path.Clean(base), area, name), nil
 }
 
@@ -115,6 +118,16 @@ func (r *run) warnIfNoProxy(ctx context.Context, domains []string) {
 	if state, _ := r.ex.Output(ctx, docker.ProxyState()); state != "running" {
 		r.log.Logf("WARNING: the proxy is not running on this server, so the domains will not answer. Start it on the server page.")
 	}
+	// Nothing can be given the host name of the dashboard; a domain from before that rule may still
+	// be here, and the proxy sends everything under that name to the dashboard (docker.InstanceRoute).
+	if host := docker.DomainHost(r.e.Store.Setting("instance_domain", "")); host != "" {
+		for _, d := range domains {
+			if docker.DomainHost(d) == host {
+				r.log.Logf("WARNING: %s is under the host name of the GET.host dashboard (%s). The proxy sends everything under that name "+
+					"to the dashboard, so this address will not answer: give the resource another one.", d, host)
+			}
+		}
+	}
 }
 
 // ---------------- applications ----------------
@@ -154,7 +167,9 @@ func (r *run) application(ctx context.Context) error {
 		r.e.Store.SetDeploymentCommit(r.d.ID, prev.CommitSHA, "rollback: "+strings.TrimPrefix(prev.CommitMessage, "rollback: "))
 		r.log.Logf("Rolling back to image %s", image)
 		if r.quiet(ctx, "docker image inspect "+q(image)+" >/dev/null 2>&1", nil) != nil {
-			if cfg.Source != "image" {
+			// What the deployment ran decides, not where the application comes from today: that may
+			// have changed since. A build of this server is in no registry.
+			if docker.BuiltHere(r.r.UUID, image) {
 				return fmt.Errorf("image %s no longer exists on the server (only the last %d builds are kept)", image, cfg.KeepImages)
 			}
 			pull := "docker pull "
@@ -267,16 +282,22 @@ type gitAccess struct {
 }
 
 func (r *run) gitAccess(ctx context.Context, cfg *docker.AppConfig) (*gitAccess, error) {
-	// Never wait for a password prompt. Only ordinary transports (no ext:: and friends) — and a path
-	// on the server itself only for the repository that was configured, never for a submodule: its
-	// address comes from the repository, which could name any other repository on this machine.
-	a := &gitAccess{env: "GIT_TERMINAL_PROMPT=0 ", opts: gitTransports, clean: cfg.GitURL}
+	// Never wait for a password prompt, in the terminal or in a window (an empty GIT_ASKPASS also
+	// keeps git from the programs that core.askPass and SSH_ASKPASS name). Only ordinary transports
+	// (no ext:: and friends) — and a path on the server itself only for the repository that was
+	// configured, never for a submodule: its address comes from the repository, which could name any
+	// other repository on this machine.
+	a := &gitAccess{env: "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= ", opts: gitTransports, clean: cfg.GitURL}
 	known, err := areaDir(r.base, "ssh", "known_hosts")
 	if err != nil {
 		return nil, err
 	}
 	// The first connection to a git host stores its key; a different key later is refused.
-	ssh := "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=" + q(known) +
+	// ssh takes the value of an option apart once more, at spaces: the file name stands in double
+	// quotes of its own, or a data directory with a space in its name would be read as two files —
+	// neither of which could be written, so no key would ever be stored. (areaDir has refused the
+	// characters that would need more than quotes.)
+	ssh := "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o " + q(`UserKnownHostsFile="`+known+`"`) +
 		" -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 	if cfg.GitKeyID != nil {
 		k, err := r.e.Store.KeyByID(*cfg.GitKeyID)
@@ -317,8 +338,20 @@ func (r *run) gitAccess(ctx context.Context, cfg *docker.AppConfig) (*gitAccess,
 // gitTransports are the options, placed right after "git", that say what a repository may be fetched
 // over. They reach the commands git starts for submodules too. (GIT_ALLOW_PROTOCOL would be shorter,
 // but it allows every listed transport to submodules as well.)
+//
+// credential.helper= empties the list of credential helpers that the machine's own git configuration
+// may name (on a Mac, Apple's and Homebrew's git name the keychain): a repository is fetched with
+// the token or key it was given in GET.host and nothing else, no token ends up in the keychain of
+// whoever runs GET.host, and no window asks for the keychain's password on a Mac nobody sits at.
 const gitTransports = " -c protocol.allow=never -c protocol.https.allow=always -c protocol.http.allow=always" +
-	" -c protocol.ssh.allow=always -c protocol.git.allow=always -c protocol.file.allow=user"
+	" -c protocol.ssh.allow=always -c protocol.git.allow=always -c protocol.file.allow=user -c credential.helper="
+
+// lfsPointersLeft prints "pointers" in a checkout that holds a Git LFS pointer where the content of
+// a file should be: a tracked file that starts like a pointer and that the repository's attributes
+// hand to the lfs filter. It goes by the files, not by the configuration of git: a machine can have
+// git-lfs and be told to skip downloads.
+const lfsPointersLeft = `git grep -z -l -I -e '^version https://git-lfs.github.com/spec/v1$' 2>/dev/null | ` +
+	`git check-attr -z --stdin filter 2>/dev/null | tr '\0' '\n' | grep -qx lfs && echo pointers`
 
 func gitConfigQuote(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
@@ -331,13 +364,15 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 	if commit != "" && !reCommit.MatchString(commit) {
 		return "", fmt.Errorf("invalid commit %q", commit)
 	}
-	if r.quiet(ctx, "command -v git >/dev/null", nil) != nil {
+	if r.quiet(ctx, docker.HasGit, nil) != nil {
 		return "", fmt.Errorf("git is not installed on this server (macOS: xcode-select --install; Debian/Ubuntu: apt-get install git)")
 	}
 	a, err := r.gitAccess(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
+	// The checkout runs with the same environment and options as the fetch: where git-lfs is set up,
+	// it is the checkout that downloads the files kept in Git LFS, with the same token.
 	git := a.env + "git" + a.opts
 	// A branch is asked for by its full name: given the bare name, git looks for a tag of that name
 	// first. What is no branch (a tag, for one) is found by the bare name after that, and the
@@ -358,13 +393,13 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 	}
 	if commit == "" {
 		r.log.Logf("Fetching %s (branch %s)", a.clean, cfg.Branch)
-		steps = append(steps, fetchBranch(1), "git checkout -q -f --detach FETCH_HEAD")
+		steps = append(steps, fetchBranch(1), git+" checkout -q -f --detach FETCH_HEAD")
 	} else {
 		r.log.Logf("Fetching %s (commit %s)", a.clean, commit)
 		// Not every server hands out a single commit by id: fall back to recent history of the branch.
 		steps = append(steps, fmt.Sprintf("{ %s fetch --no-tags --force --depth 1 -- %s %s 2>/dev/null || %s; }",
 			git, q(a.clean), commit, fetchBranch(200)),
-			"git checkout -q -f --detach "+commit)
+			git+" checkout -q -f --detach "+commit)
 	}
 	steps = append(steps,
 		// submodules, if the repository has any
@@ -379,6 +414,13 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 			return "", fmt.Errorf("git could not check out commit %s: is it on branch %s? (%w)", commit, cfg.Branch, err)
 		}
 		return "", fmt.Errorf("git could not fetch the repository or one of its submodules — check the URL, the branch name and the credentials or deploy key (%w)", err)
+	}
+	// Files kept in Git LFS arrive with their content only where git-lfs is set up to download them;
+	// everywhere else git checks out the small pointer files in their place without a word.
+	if out, _ := r.ex.Output(ctx, "cd "+q(dir)+" && "+lfsPointersLeft); out == "pointers" {
+		r.log.Logf("WARNING: this repository keeps files in Git LFS, and they were checked out as small pointer files, without their content: " +
+			"git-lfs is missing on this server, or set up to skip downloads. " +
+			"Install it and run “git lfs install” once (macOS: brew install git-lfs), then deploy again.")
 	}
 	info, err := r.ex.Output(ctx, "cd "+q(dir)+" && git log -1 --pretty=format:'%H%n%s'")
 	if err != nil {
@@ -523,8 +565,9 @@ func generatedDockerfile(pack string, cfg *docker.AppConfig, buildVars []string)
 		if cfg.BuildCommand == "" {
 			// the repository itself is the site: do not publish what was never meant to be served
 			ignore = append(ignore, ".gitignore", ".gitmodules", ".github", ".dockerignore", ".env", ".env.*", "node_modules")
-			// (the rm is for builders that know no ignore file next to a Dockerfile)
-			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nRUN rm -rf /usr/share/nginx/html/.git\n", ignore
+			// (the rm is for builders that know no ignore file next to a Dockerfile: Docker's old
+			// builder, which is what builds where the buildx plugin is missing)
+			return "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nRUN cd /usr/share/nginx/html && rm -rf " + strings.Join(ignore, " ") + "\n", ignore
 		}
 		ignore = append(ignore, "node_modules")
 		// development dependencies (the bundler) are needed for the build, so NODE_ENV=production
@@ -1036,6 +1079,28 @@ func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.App
 	return fmt.Errorf("health check failed: %s did not answer with a success status on port %d", cfg.HealthPath, cfg.Port)
 }
 
+// keptHistory is how far back the deployments are read to find the builds to keep.
+const keptHistory = 200
+
+// KeptImages names the builds of an application that are kept for rollbacks: those of its newest
+// successful deployments, up to keep different ones. deps are its deployments, newest first;
+// current is the build of a deployment that is succeeding right now ("" if none).
+func KeptImages(deps []store.Deployment, keep int, current string) map[string]bool {
+	kept := map[string]bool{}
+	if current != "" {
+		kept[current] = true
+	}
+	for _, d := range deps {
+		if len(kept) >= keep {
+			break
+		}
+		if d.Status == "success" && d.Image != "" {
+			kept[d.Image] = true
+		}
+	}
+	return kept
+}
+
 // pruneImages keeps the builds of the newest successful deployments for rollbacks and removes the
 // others. It goes by the deployments, not by the age of the images: a build that came out of the
 // cache is as old as the first build of that commit, and may still be the newest deployment.
@@ -1043,19 +1108,11 @@ func (r *run) pruneImages(ctx context.Context, cfg *docker.AppConfig, current st
 	if cfg.Source == "image" {
 		return
 	}
-	deps, err := r.e.Store.Deployments(r.r.ID, 200) // newest first
+	deps, err := r.e.Store.Deployments(r.r.ID, keptHistory) // newest first
 	if err != nil {
 		return // without them nothing is known about what a rollback may need
 	}
-	keep := map[string]bool{current: true}
-	for _, d := range deps {
-		if len(keep) >= cfg.KeepImages {
-			break
-		}
-		if d.Status == "success" && d.Image != "" {
-			keep[d.Image] = true
-		}
-	}
+	keep := KeptImages(deps, cfg.KeepImages, current)
 	out, err := r.ex.Output(ctx, "docker images --format '{{.Repository}}:{{.Tag}}' --filter reference="+q(docker.ContainerName(r.r.UUID)))
 	if err != nil {
 		return
@@ -1222,15 +1279,32 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		}
 	}
 	// The service with the domains is the one container of the project whose labels the proxy reads,
-	// and with them those of its image (see docker.RouteLabels). An image that is already here is
-	// looked at before anything is replaced …
+	// and with them those of its image (see docker.RouteLabels). Labels for the proxy may come from
+	// the compose file and from GET.host; a label that the image sets as well has their value.
+	given := map[string]bool{}
+	for name := range model.Services[main].Labels {
+		given[name] = true
+	}
+	for _, label := range spec.Labels {
+		name, _, _ := strings.Cut(label, "=")
+		given[name] = true
+	}
+	if c.build && !model.Services[main].PullsOverBuild() {
+		// The image was built just now from the build section of the compose file: the labels named
+		// there are the compose file's as well. (An image that was merely found under the name is not
+		// known to have been built that way, and neither is one that compose pulls over the build.)
+		for name := range model.Services[main].BuildLabels() {
+			given[name] = true
+		}
+	}
+	// An image that is already here is looked at before anything is replaced …
 	if routed {
 		for _, image := range model.ImageNames(main, project) {
 			labels, err := r.imageLabels(ctx, image)
 			if err != nil {
 				continue // not on the server under this name
 			}
-			if err := refuseProxyLabels(image, labels); err != nil {
+			if err := refuseProxyLabels(image, broughtAlong(labels, given)); err != nil {
 				return err
 			}
 			break
@@ -1305,9 +1379,9 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	r.log.Logf("Creating containers")
 	err = r.sh(ctx, files.Command(create))
 	if err == nil && routed {
-		// … and the image the containers were really created from (it may have been built or pulled
+		// … and what the containers were really created from (the image may have been built or pulled
 		// just now) before they start: the proxy does not look at containers that are not running.
-		err = r.createdImageAllowed(ctx, main)
+		err = r.mainLabelsAllowed(ctx, main, given)
 	}
 	if err != nil {
 		if routed {
@@ -1369,15 +1443,28 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	return nil
 }
 
-// createdImageAllowed looks at the image behind the containers of a compose project's main service,
-// started or not, the way refuseProxyLabels looks at an image.
-func (r *run) createdImageAllowed(ctx context.Context, main string) error {
-	out, err := r.ex.Output(ctx, docker.MainImageLabels(r.r.UUID, main))
+// broughtAlong returns the labels for the proxy that are not among the given ones.
+func broughtAlong(labels map[string]string, given map[string]bool) map[string]string {
+	found := map[string]string{}
+	for _, name := range docker.ProxyLabels(labels) {
+		if !given[name] {
+			found[name] = labels[name]
+		}
+	}
+	return found
+}
+
+// mainLabelsAllowed looks at the containers of a compose project's main service, started or not.
+// A container carries the labels of its image and the ones it was created with, and the proxy reads
+// them all. Those addressed to the proxy have to be among the given ones — the compose file's own
+// and GET.host's. Any other was brought along by the image, which is refused as in refuseProxyLabels.
+func (r *run) mainLabelsAllowed(ctx context.Context, main string, given map[string]bool) error {
+	out, err := r.ex.Output(ctx, docker.MainContainerLabels(r.r.UUID, main))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("could not read the labels of the image of service %s: %w", main, err)
+		return fmt.Errorf("could not read the labels of the containers of service %s: %w", main, err)
 	}
 	for _, line := range strings.Split(out, "\n") {
 		var labels map[string]string
@@ -1385,9 +1472,9 @@ func (r *run) createdImageAllowed(ctx context.Context, main string) error {
 			continue
 		}
 		if err := json.Unmarshal([]byte(line), &labels); err != nil {
-			return fmt.Errorf("could not read the labels of the image of service %s: unexpected answer %q", main, line)
+			return fmt.Errorf("could not read the labels of the containers of service %s: unexpected answer %q", main, line)
 		}
-		if err := refuseProxyLabels("of service "+main, labels); err != nil {
+		if err := refuseProxyLabels("of service "+main, broughtAlong(labels, given)); err != nil {
 			return err
 		}
 	}

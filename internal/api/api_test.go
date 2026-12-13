@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -163,7 +164,17 @@ type client struct {
 	h     *harness
 	http  *http.Client
 	token string // sent as a bearer token when set
-	csrf  bool   // send the header the dashboard sends
+	csrf  bool   // send the header the dashboard's page sends
+	key   string // the key of the session, kept the way the dashboard's page keeps it
+}
+
+// headerValue is what the dashboard's page puts into its header: the key of its session, or "1"
+// while it has none.
+func (c *client) headerValue() string {
+	if c.key != "" {
+		return c.key
+	}
+	return "1"
 }
 
 // client is a browser that has never been here.
@@ -186,6 +197,15 @@ func (h *harness) signedIn(admin bool) *client {
 	c := h.client()
 	base, _ := url.Parse(h.ts.URL)
 	c.http.Jar.SetCookies(base, []*http.Cookie{{Name: sessionCookie, Value: tok, Path: "/"}})
+	c.key = h.api.sessionKey(tok)
+	return c
+}
+
+// cookiesOf gives a browser the cookies of another one: what the browser hands to whatever else
+// answers under the dashboard's host name.
+func (c *client) cookiesOf(other *client) *client {
+	base, _ := url.Parse(c.h.ts.URL)
+	c.http.Jar.SetCookies(base, other.http.Jar.Cookies(base))
 	return c
 }
 
@@ -219,7 +239,7 @@ func (c *client) do(method, path string, body any, headers ...string) reply {
 		c.h.t.Fatal(err)
 	}
 	if c.csrf {
-		req.Header.Set("X-GetHost", "1")
+		req.Header.Set("X-GetHost", c.headerValue())
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -244,6 +264,19 @@ func (c *client) do(method, path string, body any, headers ...string) reply {
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(res.Body)
+	if res.StatusCode == 200 && method == "POST" {
+		// what the dashboard's page does: keep the key that signing in returns, drop it on signing out
+		switch path {
+		case "/api/auth/setup", "/api/auth/login":
+			var in struct {
+				SessionKey string `json:"session_key"`
+			}
+			json.Unmarshal(raw, &in)
+			c.key = in.SessionKey
+		case "/api/auth/logout":
+			c.key = ""
+		}
+	}
 	return reply{t: c.h.t, Code: res.StatusCode, Body: raw, Header: res.Header}
 }
 
@@ -296,6 +329,16 @@ func (h *harness) resource(uuid string) *store.Resource {
 }
 
 func (h *harness) stored(uuid string) string { return string(h.resource(uuid).Config) }
+
+// newest is the deployment of a resource that was made last.
+func (h *harness) newest(uuid string) *store.Deployment {
+	h.t.Helper()
+	deps, err := h.st.Deployments(h.resource(uuid).ID, 1)
+	if err != nil || len(deps) != 1 {
+		h.t.Fatalf("no deployment of %s: %v", uuid, err)
+	}
+	return &deps[0]
+}
 
 // imageApp creates an application from an image.
 func (c *client) imageApp(name string, domains ...string) reply {
@@ -517,6 +560,7 @@ func TestSigningInNeedsTheDashboardHeader(t *testing.T) {
 	mine.do("POST", "/api/auth/setup", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(200)
 	mine.csrf = false
 	mine.do("POST", "/api/auth/logout", nil).want(403)
+	mine.csrf = true
 	mine.do("GET", "/api/projects", nil).want(200) // still signed in
 
 	elsewhere.do("POST", "/api/auth/login", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(403)
@@ -525,16 +569,9 @@ func TestSigningInNeedsTheDashboardHeader(t *testing.T) {
 	elsewhere.do("POST", "/api/auth/login", map[string]string{"email": "me@example.com", "password": "correct horse"}).want(200)
 }
 
-func TestMutationsNeedTheDashboardHeader(t *testing.T) {
+func TestAPITokensNeedNoHeader(t *testing.T) {
 	h := newHarness(t)
 	c := h.signedIn(true)
-	c.csrf = false
-	// what a form on another website could send: the session cookie, but not the header
-	if r := c.do("POST", "/api/projects", map[string]string{"name": "from-elsewhere"}); r.Code != 403 {
-		t.Fatalf("a request without the header was accepted: %d %s", r.Code, r.Body)
-	}
-	c.do("GET", "/api/projects", nil).want(200)
-	c.csrf = true
 	c.do("POST", "/api/projects", map[string]string{"name": "mine"}).want(201)
 
 	// API tokens are not attached by browsers on their own, so they need no header
@@ -1510,6 +1547,132 @@ func TestDeployCancelAndRollbackRules(t *testing.T) {
 	if r := c.do("POST", "/api/deployments/"+dump.UUID+"/rollback", nil); r.Code != 400 || !strings.Contains(r.errorText(), "backup") {
 		t.Errorf("rollback of a database: %d %s", r.Code, r.Body)
 	}
+}
+
+// The list of deployments says which of them can be put back as they were. What is built on the
+// server goes by the builds that are kept: those of the newest successful deployments.
+func TestDeploymentListSaysWhatCanBeRolledBackTo(t *testing.T) {
+	h := newHarness(t)
+	c := h.signedIn(true)
+	add := func(uuid, status, image, commit string) string {
+		t.Helper()
+		d, err := h.st.CreateDeployment(h.resource(uuid).ID, "test", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.st.StartDeployment(d.ID)
+		if image != "" {
+			h.st.SetDeploymentImage(d.ID, image)
+		}
+		if commit != "" {
+			h.st.SetDeploymentCommit(d.ID, commit, "a change")
+		}
+		h.st.FinishDeployment(d.ID, status)
+		return d.UUID
+	}
+	// check compares what the list says about the named deployments
+	check := func(what, uuid string, want map[string]bool) {
+		t.Helper()
+		got := map[string]bool{}
+		for _, d := range c.do("GET", "/api/resources/"+uuid+"/deployments", nil).want(200).list() {
+			can, isBool := d["can_roll_back"].(bool)
+			if !isBool {
+				t.Fatalf("%s: a deployment without can_roll_back: %v", what, d)
+			}
+			got[d["uuid"].(string)] = can
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d deployments listed, want %d", what, len(got), len(want))
+		}
+		for id, can := range want {
+			if got[id] != can {
+				t.Errorf("%s: can_roll_back of a deployment is %v, want %v", what, got[id], can)
+			}
+		}
+	}
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+
+	// built on the server: the builds of the two newest successful versions are kept
+	built := c.gitApp(map[string]any{"build_pack": "dockerfile", "keep_images": 2})["uuid"].(string)
+	repo := "gh-" + built
+	v1 := add(built, "success", repo+":aaa", commit)
+	v2 := add(built, "success", repo+":bbb", commit)
+	v3 := add(built, "failed", repo+":ccc", commit) // built, but it never answered
+	v4 := add(built, "success", repo+":ddd", commit)
+	check("three versions", built, map[string]bool{v1: false, v2: true, v3: false, v4: true})
+	back := add(built, "success", repo+":bbb", commit) // a rollback to the second version runs its build
+	check("after a rollback", built, map[string]bool{v1: false, v2: true, v3: false, v4: true, back: true})
+	v5 := add(built, "success", repo+":eee", commit)
+	check("a newer version", built, map[string]bool{v1: false, v2: true, v3: false, v4: false, back: true, v5: true})
+	running, err := h.st.CreateDeployment(h.resource(built).ID, "test", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.st.StartDeployment(running.ID)
+	h.st.SetDeploymentImage(running.ID, repo+":fff") // built, not yet answering
+	check("while the next one runs", built, map[string]bool{v1: false, v2: true, v3: false, v4: false, back: true, v5: true, running.UUID: false})
+	h.st.FinishDeployment(running.ID, "cancelled")
+	// the setting decides, and the list follows it
+	c.do("PUT", "/api/resources/"+built, map[string]any{"config": map[string]any{"keep_images": 3}}).want(200)
+	check("three builds kept", built, map[string]bool{v1: false, v2: true, v3: false, v4: true, back: true, v5: true, running.UUID: false})
+
+	// an image from a registry is pulled again if it is gone: every version that recorded one
+	pulled := c.imageApp("web").want(201).object()["uuid"].(string)
+	var all []string
+	for i := 0; i < 5; i++ {
+		all = append(all, add(pulled, "success", "nginx@sha256:"+strings.Repeat(strconv.Itoa(i), 64), ""))
+	}
+	noImage := add(pulled, "success", "", "")
+	failed := add(pulled, "failed", "nginx@sha256:"+strings.Repeat("9", 64), "")
+	want := map[string]bool{noImage: false, failed: false}
+	for _, id := range all {
+		want[id] = true
+	}
+	check("an image from a registry", pulled, want)
+
+	// a compose project goes back by its commit
+	stack := c.gitApp(map[string]any{"git_url": "https://git.example.com/acme/stack.git", "build_pack": "compose"})["uuid"].(string)
+	withCommit := add(stack, "success", "", commit)
+	without := add(stack, "success", "", "")
+	broken := add(stack, "failed", "", commit)
+	check("a compose project", stack, map[string]bool{withCommit: true, without: false, broken: false})
+
+	// Where an application comes from can be changed, and its older deployments stay what they
+	// were. Built here once, an image from a registry today: a build counts while it is kept.
+	moved := c.gitApp(map[string]any{"build_pack": "dockerfile", "keep_images": 2})["uuid"].(string)
+	own := "gh-" + moved
+	b1 := add(moved, "success", own+":aaa", commit)
+	b2 := add(moved, "success", own+":bbb", commit)
+	b3 := add(moved, "success", own+":ccc", commit)
+	c.do("PUT", "/api/resources/"+moved, map[string]any{"config": map[string]any{"source": "image", "image": "nginx:alpine"}}).want(200)
+	check("built once, an image today", moved, map[string]bool{b1: false, b2: true, b3: true})
+	const digestStart = "111111111111" // what a deployment of an image records in the place of a commit
+	p1 := add(moved, "success", "nginx@sha256:"+strings.Repeat("1", 64), digestStart)
+	check("built once, an image today, one version later", moved, map[string]bool{b1: false, b2: false, b3: true, p1: true})
+	// … and back: the image from the registry can be pulled again however many builds came after it
+	c.do("PUT", "/api/resources/"+moved, map[string]any{"config": map[string]any{"source": "git", "build_pack": "dockerfile"}}).want(200)
+	b4 := add(moved, "success", own+":ddd", commit)
+	b5 := add(moved, "success", own+":eee", commit)
+	check("an image once, built today", moved, map[string]bool{b1: false, b2: false, b3: false, p1: true, b4: true, b5: true})
+	c.do("POST", "/api/deployments/"+p1+"/rollback", nil).want(202)
+	// as a compose project it goes back by commits, and the start of a digest is none
+	h.st.FinishDeployment(h.newest(moved).ID, "cancelled")
+	c.do("PUT", "/api/resources/"+moved, map[string]any{"config": map[string]any{"build_pack": "compose"}}).want(200)
+	check("a compose project today", moved, map[string]bool{b1: true, b2: true, b3: true, p1: false, b4: true, b5: true, h.newest(moved).UUID: false})
+	if r := c.do("POST", "/api/deployments/"+p1+"/rollback", nil); r.Code != 400 || !strings.Contains(r.errorText(), "no commit") {
+		t.Errorf("a compose project was sent back to the start of a digest: %d %s", r.Code, r.Body)
+	}
+
+	// a database has backups instead
+	db := c.database("postgresql")["uuid"].(string)
+	started := add(db, "success", "postgres:17", "")
+	check("a database", db, map[string]bool{started: false})
+
+	// and what the list offers is what a rollback accepts
+	c.do("POST", "/api/deployments/"+v2+"/rollback", nil).want(202)
+	c.do("POST", "/api/deployments/"+withCommit+"/rollback", nil).want(202)
+	c.do("POST", "/api/deployments/"+without+"/rollback", nil).want(400)
+	c.do("POST", "/api/deployments/"+v3+"/rollback", nil).want(400)
 }
 
 func TestDeployRunsThroughTheEngine(t *testing.T) {
