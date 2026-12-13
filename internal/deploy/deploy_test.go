@@ -192,7 +192,26 @@ func (f *fixture) status(d *store.Deployment) string {
 	return cur.Status
 }
 
+// waitStatus waits for a deployment to reach a status. For a result it also waits until the engine
+// is done with the deployment: the result is visible a moment before the engine has looked at the
+// containers once more and sent the notification, and a test that checks those must not be early.
 func (f *fixture) waitStatus(d *store.Deployment, want string) {
+	f.t.Helper()
+	result := want == "success" || want == "failed" || want == "cancelled"
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.status(d) == want && !(result && f.working(d)) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	logs, _, _ := f.st.DeploymentLogs(d.ID, 0)
+	f.t.Fatalf("deployment %d: status %q (engine still at work: %v), want %q\n%s", d.ID, f.status(d), f.working(d), want, logs)
+}
+
+// waitVisible waits for the status alone: for tests about the moment in which a result can be seen
+// while the engine still holds the resource.
+func (f *fixture) waitVisible(d *store.Deployment, want string) {
 	f.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -203,6 +222,14 @@ func (f *fixture) waitStatus(d *store.Deployment, want string) {
 	}
 	logs, _, _ := f.st.DeploymentLogs(d.ID, 0)
 	f.t.Fatalf("deployment %d: status %q, want %q\n%s", d.ID, f.status(d), want, logs)
+}
+
+// working tells whether the engine still runs a job for the deployment.
+func (f *fixture) working(d *store.Deployment) bool {
+	f.e.mu.Lock()
+	defer f.e.mu.Unlock()
+	_, ok := f.e.jobs[d.ID]
+	return ok
 }
 
 func (f *fixture) logs(d *store.Deployment) string {
@@ -535,6 +562,7 @@ func TestBackupLifecycle(t *testing.T) {
 	if b.Status != "running" || !strings.HasSuffix(b.Filename, docker.BackupExtension("postgresql")) {
 		t.Fatalf("backup: %+v", b)
 	}
+	handed := *b
 	<-entered
 	if _, err := f.e.StartBackup(f.db); !errors.Is(err, ErrBackupRunning) {
 		t.Fatalf("second backup: %v", err)
@@ -553,6 +581,11 @@ func TestBackupLifecycle(t *testing.T) {
 	}
 	if !f.n.has("backup_success") {
 		t.Error("no notification")
+	}
+	// what StartBackup handed out is the caller's: the API is still writing it into its answer
+	// when a quick dump ends, so the engine must not write into it
+	if *b != handed {
+		t.Errorf("the engine changed the backup it had handed out: %+v, was %+v", *b, handed)
 	}
 	for _, c := range f.ex.cmds {
 		if strings.Contains(c, "s3cret-pass-word") {
@@ -1475,7 +1508,7 @@ func TestActionRightAfterADeploymentIsNotTurnedAway(t *testing.T) {
 	f.start()
 	looking, goOn := f.blockOn(docker.PSCommand)
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	f.waitStatus(d, "success")
+	f.waitVisible(d, "success")
 	<-looking // the result is recorded, the engine has not let go of the resource yet
 
 	done := make(chan error, 1)

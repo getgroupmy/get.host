@@ -497,8 +497,8 @@ func (e *Engine) endDBJob(resourceID int64) {
 	e.mu.Unlock()
 }
 
-// StartBackup records a backup and runs the dump in the background. The returned backup has status
-// "running"; it changes to "success" or "failed" when the dump ends.
+// StartBackup records a backup and runs the dump in the background. The returned backup has the
+// status "running" and belongs to the caller: how the dump ended is written to the store alone.
 func (e *Engine) StartBackup(r *store.Resource) (*store.Backup, error) {
 	if r.Kind != store.KindDatabase {
 		return nil, errors.New("only databases can be backed up")
@@ -563,7 +563,6 @@ func (e *Engine) runBackup(ctx context.Context, r *store.Resource, cfg *docker.D
 	sizeStr, _ := ex.Output(ctx, "wc -c < "+q(dest))
 	size, _ := strconv.ParseInt(strings.TrimSpace(sizeStr), 10, 64)
 	e.Store.FinishBackup(b.ID, "success", "", size)
-	b.Status, b.Size = "success", size
 	e.pruneBackups(ex, r, cfg)
 	return nil
 }
