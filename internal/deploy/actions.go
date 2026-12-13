@@ -638,9 +638,20 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 		if err != nil {
 			return err
 		}
+		// Read to its end before the database is touched: a file that is cut short or damaged
+		// would otherwise be found out half-way, and only PostgreSQL takes back half a restore.
+		if _, err := ex.Output(ctx, docker.BackupIntact(src)); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			return fmt.Errorf("the backup file is damaged, so nothing was restored: %w", err)
+		}
 		name := docker.ContainerName(r.UUID)
 		if cmd := docker.RestoreCommand(r.UUID, cfg, src); cmd != "" {
 			out, err = ex.Output(ctx, cmd)
+			if err != nil && strings.Contains(err.Error(), "max_locks_per_transaction") {
+				err = fmt.Errorf("%w\n%s", err, manyLargeObjects)
+			}
 			return err
 		}
 		// Redis and Valkey load a snapshot only at startup: stop, rewrite the data files, start.
@@ -674,6 +685,11 @@ func (e *Engine) Restore(ctx context.Context, r *store.Resource, b *store.Backup
 	}
 	return out, err
 }
+
+// manyLargeObjects explains the one error of a PostgreSQL restore that its own text does not: every
+// large object takes a lock until the transaction ends, and the restore is one transaction.
+const manyLargeObjects = "Nothing was changed. The backup holds more large objects than PostgreSQL loads in one transaction with its current settings: " +
+	"run ALTER SYSTEM SET max_locks_per_transaction = 1024; in the database (more for more than a few ten thousand large objects), restart it and restore again."
 
 // ErrBackupMissing means the backup's file is gone from the server.
 var ErrBackupMissing = errors.New("the backup file no longer exists on the server")

@@ -199,16 +199,27 @@ Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASS
 
 - Backups are compressed dumps, stored below the data directory of the server that runs the database and
   readable only by the account GET.host runs as. Schedule them per database (hourly, daily or weekly) and
-  choose how many to keep.
-- What a restore does to data that is newer than the backup depends on the engine. PostgreSQL and MongoDB
-  put back everything that is in the backup, and leave tables or collections created after it. MySQL and
-  MariaDB drop the database and create it again from the backup. Redis and Valkey replace all keys, and the
-  database is stopped and started for it.
+  choose how many to keep. A PostgreSQL backup is a `pg_dump` archive (custom format) inside gzip:
+  `gunzip -c file.dump.gz | pg_restore -d …` loads it anywhere else, and `… | pg_restore -f -` prints it as
+  SQL. The other files are what `mysqldump`, `mongodump --archive` and Redis' `SAVE` write.
+- A restore reads the backup file to its end first: a damaged file is refused before the database is
+  touched. What it does to data that is newer than the backup depends on the engine.
+  - **PostgreSQL** is emptied and loaded in one transaction. Afterwards it holds what the backup held and
+    nothing else, and a restore that cannot finish — an error half-way, GET.host or the connection to the
+    server going away — changes nothing.
+  - **MySQL and MariaDB** drop the database and create it again from the backup. **MongoDB** puts back
+    every collection of the backup and leaves collections created after it. These three cannot take back
+    half a restore: one that was interrupted has to be run again.
+  - **Redis and Valkey** replace all keys; the database is stopped and started for it.
+- Two things are beyond a restore from the dashboard: extensions that come with a restore procedure of
+  their own (TimescaleDB), and PostgreSQL databases with many thousands of large objects, which need a
+  higher `max_locks_per_transaction` to be loaded in one transaction (the error says so).
 - Moving to a newer major version of a database usually needs a dump and a restore, not just a new image.
-- Deploying a database again replaces its container and keeps the data volume; the database is away for a
-  few seconds. Cancelling the deploy, stopping GET.host or a crash in that moment does not leave it stopped:
-  the new container is still started, and after a crash the next start of GET.host starts the database
-  again or, if its container is gone, deploys it once more.
+- Deploying a database again starts a new container on the same data volume. The previous container is
+  stopped and kept until the new one accepts connections, so the database is away for a few seconds. If
+  the new one does not come up — a port that is taken, an image that cannot read the data — the previous
+  container is put back and started again, and the deployment fails with the reason. The same happens when
+  the deployment is cancelled, GET.host is stopped or the machine crashes in that moment.
 - MySQL passwords cannot contain `'` or `\` (the MySQL image cannot set such a password).
 
 ## Good to know

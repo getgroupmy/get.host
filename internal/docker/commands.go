@@ -581,6 +581,8 @@ func BackupExtension(engine string) string {
 		return ".archive.gz"
 	case "redis", "valkey":
 		return ".rdb.gz"
+	case "postgresql":
+		return ".dump.gz"
 	}
 	return ".sql.gz"
 }
@@ -592,7 +594,10 @@ func BackupCommand(uuid string, c *DatabaseConfig, dest string) string {
 	var dump string
 	switch c.Engine {
 	case "postgresql":
-		dump = `exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists`
+		// pg_dump's archive format, not SQL text: pg_restore loads it as one transaction, large
+		// objects included, and notices an archive that was cut short. Left uncompressed, since
+		// gzip follows.
+		dump = `exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -Z0`
 	case "mysql":
 		dump = `exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --routines --triggers --add-drop-database --databases "$MYSQL_DATABASE"`
 	case "mariadb":
@@ -612,41 +617,98 @@ func BackupCommand(uuid string, c *DatabaseConfig, dest string) string {
 		PrivateDir(path.Dir(dest)), ContainerName(uuid), q(dump), q(part), q(part), q(dest))
 }
 
-// postgresEmpty is sent ahead of a PostgreSQL dump, inside the same transaction: it empties the
-// database, so that afterwards it holds what the backup holds and nothing else.
+// A PostgreSQL restore is all or nothing, and afterwards the database holds what the backup holds
+// and nothing else. Inside the container pg_restore writes the archive out as a script and psql
+// runs it:
 //
-// The dump alone cannot do that. It drops only what it is about to create, and without CASCADE: a
-// table or view that was added after the backup and refers to a table of the backup makes the first
-// of those statements fail, and with it the whole restore — just when one is needed, after a
-// migration that went wrong. Every schema goes with what it contains (extensions kept in it
-// included: the dump creates them again); "public" comes back with the owner and the privileges it
-// had, which differ between PostgreSQL versions and are not part of a dump unless they were changed.
-const postgresEmpty = `SET client_min_messages = warning;
+//   - pg_restore -1 makes one transaction of it, large objects included (a plain SQL dump carries
+//     a COMMIT of its own for those), and writes the COMMIT only once it has read the archive to
+//     its end. A stream that stops early — GET.host or the connection to the server going away
+//     during a restore, a damaged file — never gets that far, and PostgreSQL undoes everything
+//     when psql leaves. (psql -1 does the opposite: it commits at the end of its input, wherever
+//     that is, and half a dump with it.)
+//   - postgresEmpty goes first, in the same transaction, and postgresDone last.
+//
+// postgresEmpty empties the database. The archive alone cannot do that: it drops only what it is
+// about to create, and without CASCADE, so a table or view that was added after the backup and
+// refers to a table of the backup makes the first of those statements fail, and with it the whole
+// restore — just when one is needed, after a migration that went wrong.
+//
+//   - Extensions go first: one that owns a schema (postgis_topology, pg_cron) does not let the
+//     schema be dropped. The archive creates them again.
+//   - Every schema goes with what it contains. "public" comes back with the owner and the
+//     privileges it had, which differ between PostgreSQL versions and are not part of a backup
+//     unless they were changed — and it is created when it is missing: pg_dump never creates it,
+//     so a restore after "DROP SCHEMA public CASCADE" would fail on the first table.
+//   - Large objects are in no schema and go as well.
+//   - Event triggers of the database do not run meanwhile (session_replication_role): one that
+//     writes down what is dropped would fail on its own table, and the restore with it.
+//
+// pg_restore writes its script to standard output only from PostgreSQL 12 on.
+const postgresEmpty = `BEGIN;
+SET LOCAL gethost.restoring = 'yes';
+SET client_min_messages = error;
 DO $gethost$
 DECLARE
-  s text; own text; acl aclitem[]; a record;
+  s text; own text; acl aclitem[]; a record; role text;
 BEGIN
+  IF pg_catalog.current_setting('server_version_num')::int < 120000 THEN
+    RAISE EXCEPTION 'restoring a backup needs PostgreSQL 12 or newer';
+  END IF;
+  role := pg_catalog.current_setting('session_replication_role');
+  BEGIN
+    SET LOCAL session_replication_role = replica;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  FOR s IN SELECT extname FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql' LOOP
+    EXECUTE pg_catalog.format('DROP EXTENSION IF EXISTS %I CASCADE', s);
+  END LOOP;
   FOR s IN SELECT nspname FROM pg_catalog.pg_namespace
            WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public')
   LOOP
-    EXECUTE format('DROP SCHEMA %I CASCADE', s);
+    EXECUTE pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE', s);
   END LOOP;
   SELECT pg_catalog.pg_get_userbyid(nspowner), nspacl INTO own, acl
     FROM pg_catalog.pg_namespace WHERE nspname = 'public';
   IF FOUND THEN
     DROP SCHEMA public CASCADE;
-    EXECUTE format('CREATE SCHEMA public AUTHORIZATION %I', own);
-    COMMENT ON SCHEMA public IS 'standard public schema';
+    EXECUTE pg_catalog.format('CREATE SCHEMA public AUTHORIZATION %I', own);
     IF acl IS NOT NULL THEN
-      FOR a IN SELECT * FROM aclexplode(acl) LOOP
-        EXECUTE format('GRANT %s ON SCHEMA public TO %s%s', a.privilege_type,
-          CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_catalog.pg_get_userbyid(a.grantee)) END,
+      FOR a IN SELECT * FROM pg_catalog.aclexplode(acl) LOOP
+        EXECUTE pg_catalog.format('GRANT %s ON SCHEMA public TO %s%s', a.privilege_type,
+          CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(a.grantee)) END,
           CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
       END LOOP;
     END IF;
+  ELSIF pg_catalog.current_setting('server_version_num')::int >= 150000 THEN
+    CREATE SCHEMA public AUTHORIZATION pg_database_owner;
+    GRANT USAGE ON SCHEMA public TO PUBLIC;
+  ELSE
+    EXECUTE pg_catalog.format('CREATE SCHEMA public AUTHORIZATION %I',
+      (SELECT rolname FROM pg_catalog.pg_roles WHERE oid = 10));
+    GRANT ALL ON SCHEMA public TO PUBLIC;
+  END IF;
+  COMMENT ON SCHEMA public IS 'standard public schema';
+  PERFORM pg_catalog.lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata;
+  PERFORM pg_catalog.set_config('session_replication_role', role, true);
+END
+$gethost$;`
+
+// postgresDone follows the script of pg_restore. The mark postgresEmpty set lasts as long as its
+// transaction: where it still stands, nothing was committed, and the restore must not pass for done.
+const postgresDone = `DO $gethost$
+BEGIN
+  IF pg_catalog.current_setting('gethost.restoring', true) = 'yes' THEN
+    RAISE EXCEPTION 'the restore did not reach its end: nothing was changed';
   END IF;
 END
 $gethost$;`
+
+// postgresRestore runs inside the database container with the archive on standard input. Both
+// programs must succeed: psql leaves with 0 when its input simply ends, which is what happens
+// when pg_restore gives up half-way.
+var postgresRestore = `st=$( { { printf '%s\n' ` + q(postgresEmpty) + `; pg_restore --clean --if-exists -1 -f - && printf '%s\n' ` + q(postgresDone) + `; echo $? >&3; } | ` +
+	`psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null; } 3>&1 ); rc=$?; [ "$st" = 0 ] || exit 1; exit $rc`
 
 // RestoreCommand loads a backup produced by BackupCommand into the running database.
 // It returns "" for Redis and Valkey, which are restored offline (see RedisRestoreCommand).
@@ -654,10 +716,7 @@ func RestoreCommand(uuid string, c *DatabaseConfig, src string) string {
 	var load string
 	switch c.Engine {
 	case "postgresql":
-		// one transaction: a restore that fails half-way leaves the database as it was
-		load = `exec psql -q -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null`
-		return fmt.Sprintf("set -o pipefail; { printf '%%s\n' %s; gunzip -c %s; } | docker exec -i %s sh -c %s",
-			q(postgresEmpty), q(src), ContainerName(uuid), q(load))
+		load = postgresRestore
 	case "mysql":
 		load = `exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD"`
 	case "mariadb":
@@ -668,6 +727,12 @@ func RestoreCommand(uuid string, c *DatabaseConfig, src string) string {
 		return ""
 	}
 	return fmt.Sprintf("set -o pipefail; gunzip -c %s | docker exec -i %s sh -c %s", q(src), ContainerName(uuid), q(load))
+}
+
+// BackupIntact reads a backup file to its end without loading it anywhere. A restore starts only
+// after that: except for PostgreSQL the engines cannot take back what they have loaded so far.
+func BackupIntact(src string) string {
+	return "gunzip -t " + q(src)
 }
 
 // redisRestoreScript runs in a helper container while the database container is stopped: the image

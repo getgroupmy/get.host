@@ -1708,7 +1708,7 @@ func TestBackups(t *testing.T) {
 	// the answer comes at once; the dump runs on
 	b := c.do("POST", "/api/resources/"+uuid+"/backups", nil).want(202).object()
 	id := b["uuid"].(string)
-	if b["status"] != "running" || !strings.HasSuffix(b["filename"].(string), ".sql.gz") {
+	if b["status"] != "running" || !strings.HasSuffix(b["filename"].(string), ".dump.gz") {
 		t.Fatalf("started backup: %v", b)
 	}
 	c.do("POST", "/api/resources/"+uuid+"/backups", nil).want(409) // one at a time

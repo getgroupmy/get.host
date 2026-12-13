@@ -981,10 +981,10 @@ function tabDanger(r, body) {
 async function tabBackups(r, body, nav) {
   // what a restore does to data that is newer than the backup differs by engine
   const restoreNote = {
-    postgresql: 'Everything that is in the backup is put back as it was; tables created after it stay.',
-    mongodb: 'Every collection that is in the backup is put back as it was; collections created after it stay.',
-    mysql: 'The database is dropped and created again from the backup.',
-    mariadb: 'The database is dropped and created again from the backup.',
+    postgresql: 'The database is emptied and loaded from the backup in one step: afterwards it holds what the backup holds and nothing else. A restore that cannot finish changes nothing.',
+    mongodb: 'Every collection that is in the backup is put back as it was; collections created after it stay. A restore that is interrupted has to be run again.',
+    mysql: 'The database is dropped and created again from the backup. A restore that is interrupted has to be run again.',
+    mariadb: 'The database is dropped and created again from the backup. A restore that is interrupted has to be run again.',
     redis: 'All keys are replaced by those of the backup. The database is stopped and started for this.',
     valkey: 'All keys are replaced by those of the backup. The database is stopped and started for this.',
   }[r.config.engine] || 'What the database holds now is replaced.';

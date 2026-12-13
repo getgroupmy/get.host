@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -885,39 +886,105 @@ func TestAppSourceAndBuildPackFit(t *testing.T) {
 	}
 }
 
-// A PostgreSQL restore first empties the database: what was created after the backup may depend on
-// what the dump drops and creates again, and the restore would fail on it.
-func TestPostgresRestoreStartsFromAnEmptyDatabase(t *testing.T) {
-	cmd := RestoreCommand("abc", &DatabaseConfig{Engine: "postgresql"}, "/b/it's.sql.gz")
+// A PostgreSQL restore is one transaction: it empties the database, loads the archive, and counts
+// as done only when pg_restore read the archive to its end and psql ran all of what it wrote.
+func TestPostgresRestore(t *testing.T) {
+	cmd := RestoreCommand("abc", &DatabaseConfig{Engine: "postgresql"}, "/b/it's.dump.gz")
+	if want := `set -o pipefail; gunzip -c '/b/it'\''s.dump.gz' | docker exec -i gh-abc sh -c `; !strings.HasPrefix(cmd, want) {
+		t.Fatalf("got %s", cmd)
+	}
+	// psql -1 commits at the end of its input, wherever that is: a stream that stops early would
+	// leave half a backup in an emptied database
+	if regexp.MustCompile(`psql [^|;]* -1( |$)`).MatchString(cmd) {
+		t.Errorf("psql wraps its input in a transaction of its own: %s", cmd)
+	}
 	for _, want := range []string{
-		"set -o pipefail; { printf '%s\n' 'SET client_min_messages = warning;",
+		"BEGIN;\nSET LOCAL gethost.restoring = 'yes';",
+		"DROP EXTENSION IF EXISTS %I CASCADE", // before the schemas: an extension keeps its schema from being dropped
+		"DROP SCHEMA IF EXISTS %I CASCADE",
 		"DROP SCHEMA public CASCADE;",
-		`; gunzip -c '/b/it'\''s.sql.gz'; } | docker exec -i gh-abc sh -c `,
-		"psql -q -v ON_ERROR_STOP=1 -1 ", // one transaction: all of it, or nothing
+		"CREATE SCHEMA public AUTHORIZATION pg_database_owner;", // pg_dump never creates it
+		"lo_unlink(oid) FROM pg_catalog.pg_largeobject_metadata",
+		"SET LOCAL session_replication_role = replica;",
 	} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("%q missing in:\n%s", want, cmd)
+		if !strings.Contains(postgresEmpty, want) {
+			t.Errorf("%q missing in:\n%s", want, postgresEmpty)
 		}
 	}
-	// Run it with stand-ins: the database receives the preamble, then the dump, as one stream.
-	dir := t.TempDir()
-	received := filepath.Join(dir, "received.sql")
-	script := `docker() { cat > ` + q(received) + `; }; gunzip() { printf 'CREATE TABLE restored();\n'; }; ` + cmd
-	if out, err := exec.Command("/bin/bash", "-c", script).CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
+	if ext, schemas := strings.Index(postgresEmpty, "DROP EXTENSION"), strings.Index(postgresEmpty, "DROP SCHEMA"); ext > schemas {
+		t.Error("extensions must go before the schemas they own")
 	}
-	got, err := os.ReadFile(received)
+
+	// Run it with stand-ins for the programs: what does the database receive, and when does the
+	// restore pass for done?
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	received := filepath.Join(dir, "received.sql")
+	flag := func(name string) string { return q(filepath.Join(dir, name)) }
+	standIn := func(name, script string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	standIn("docker", `[ "$1 $2 $3 $4 $5" = "exec -i gh-abc sh -c" ] || exit 64; shift 3; exec "$@"`)
+	standIn("gunzip", `printf 'the archive'; [ ! -e `+flag("damaged")+` ] || exit 1`)
+	standIn("pg_restore", `[ "$*" = "--clean --if-exists -1 -f -" ] || exit 64
+[ "$(cat)" = "the archive" ] || exit 65
+printf 'BEGIN;\nCREATE TABLE restored();\n'
+[ ! -e `+flag("cut")+` ] || exit 1
+printf 'COMMIT;\n'`)
+	standIn("psql", `[ "$*" = "-q -v ON_ERROR_STOP=1 -U app -d shop" ] || exit 64
+cat > `+q(received)+`
+[ ! -e `+flag("refused")+` ] || exit 3`)
+	run := func(flags ...string) (string, error) {
+		t.Helper()
+		for _, name := range []string{"damaged", "cut", "refused"} {
+			os.Remove(filepath.Join(dir, name))
+		}
+		for _, name := range flags {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		os.Remove(received)
+		c := exec.Command("/bin/bash", "-c", cmd)
+		c.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "POSTGRES_USER=app", "POSTGRES_DB=shop")
+		out, err := c.CombinedOutput()
+		got, _ := os.ReadFile(received)
+		if err != nil {
+			err = fmt.Errorf("%v: %s", err, out)
+		}
+		return string(got), err
+	}
+
+	got, err := run()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := postgresEmpty + "\nCREATE TABLE restored();\n"; string(got) != want {
+	if want := postgresEmpty + "\nBEGIN;\nCREATE TABLE restored();\nCOMMIT;\n" + postgresDone + "\n"; got != want {
 		t.Errorf("the database received:\n%s\nwant:\n%s", got, want)
 	}
-	// a dump that cannot be read fails the restore, whatever psql made of the rest
-	script = `docker() { cat >/dev/null; }; gunzip() { return 1; }; ` + cmd
-	if err := exec.Command("/bin/bash", "-c", script).Run(); err == nil {
-		t.Error("an unreadable backup must fail the restore")
+	// pg_restore gives up half-way (the archive ends early): no COMMIT reaches the database, the
+	// final check is not sent, and the restore fails although psql saw nothing wrong
+	got, err = run("cut")
+	if err == nil {
+		t.Error("a restore that pg_restore gave up on passed for done")
 	}
+	if strings.Contains(got, "COMMIT") || strings.Contains(got, postgresDone) {
+		t.Errorf("the database received:\n%s", got)
+	}
+	if _, err = run("refused"); err == nil {
+		t.Error("a restore that psql stopped passed for done")
+	}
+	// the file cannot be read to its end, whatever was made of what came out of it
+	if _, err = run("damaged"); err == nil {
+		t.Error("a restore from a file that gunzip could not read passed for done")
+	}
+
 	// the other engines replace what they load themselves
 	for _, engine := range []string{"mysql", "mariadb", "mongodb"} {
 		if cmd := RestoreCommand("abc", &DatabaseConfig{Engine: engine}, "/b/x.gz"); !strings.HasPrefix(cmd, "set -o pipefail; gunzip -c '/b/x.gz' | docker exec -i gh-abc sh -c ") {
@@ -927,6 +994,23 @@ func TestPostgresRestoreStartsFromAnEmptyDatabase(t *testing.T) {
 	for _, engine := range []string{"redis", "valkey"} {
 		if cmd := RestoreCommand("abc", &DatabaseConfig{Engine: engine}, "/b/x.gz"); cmd != "" {
 			t.Errorf("%s is restored offline: %s", engine, cmd)
+		}
+	}
+	if got := BackupIntact("/b/it's.gz"); got != `gunzip -t '/b/it'\''s.gz'` {
+		t.Errorf("got %s", got)
+	}
+}
+
+// PostgreSQL is backed up as a pg_dump archive: the only form pg_restore can load as one
+// transaction and check for completeness.
+func TestPostgresBackupIsAnArchive(t *testing.T) {
+	cmd := BackupCommand("u1", &DatabaseConfig{Engine: "postgresql"}, "/b/x.dump.gz")
+	if !strings.Contains(cmd, `pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -Z0'`) {
+		t.Errorf("got %s", cmd)
+	}
+	for engine, want := range map[string]string{"postgresql": ".dump.gz", "mysql": ".sql.gz", "mariadb": ".sql.gz", "mongodb": ".archive.gz", "redis": ".rdb.gz", "valkey": ".rdb.gz"} {
+		if got := BackupExtension(engine); got != want {
+			t.Errorf("%s: %s, want %s", engine, got, want)
 		}
 	}
 }

@@ -439,6 +439,87 @@ func TestRestoreThatCannotStopTheDatabaseStartsItAgain(t *testing.T) {
 	}
 }
 
+// A backup file is read to its end before the database is touched: except for PostgreSQL the
+// engines cannot take back what they loaded from a file that turns out to be cut short.
+func TestRestoreReadsTheBackupToItsEndFirst(t *testing.T) {
+	f := newFixture(t)
+	src := "/srv/gethost/backups/" + f.db.UUID + "/a.dump.gz"
+	b := &store.Backup{Status: "success", Filename: "a.dump.gz"}
+	if _, err := f.e.Restore(context.Background(), f.db, b); err != nil {
+		t.Fatal(err)
+	}
+	check, load := f.ex.exact(docker.BackupIntact(src)), f.ex.step("pg_restore")
+	if check < 0 || load < 0 || check > load {
+		t.Fatalf("checked at %d, loaded at %d\n%s", check, load, strings.Join(f.ex.cmds, "\n"))
+	}
+
+	// a damaged file: nothing is loaded, and for Redis the database is not even stopped
+	damaged := func(cmd string) (string, bool, error) {
+		if strings.HasPrefix(cmd, "gunzip -t ") {
+			return "gzip: unexpected end of file\n", true, errors.New("exit status 1")
+		}
+		return "", false, nil
+	}
+	f = newFixture(t)
+	f.answer(damaged)
+	_, err := f.e.Restore(context.Background(), f.db, b)
+	if err == nil || !strings.Contains(err.Error(), "the backup file is damaged, so nothing was restored") {
+		t.Fatalf("got %v", err)
+	}
+	if f.ex.ran("pg_restore") || f.ex.ran("docker exec") {
+		t.Errorf("a damaged backup was loaded\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+
+	f = newFixture(t)
+	cfg, _ := json.Marshal(docker.DatabaseConfig{Engine: "redis", Password: "redis-pass-word"})
+	p, err := f.st.Projects()
+	if err != nil || len(p) == 0 {
+		t.Fatal("no project", err)
+	}
+	r, err := f.st.CreateResource(&store.Resource{EnvironmentID: p[0].Environments[0].ID, ServerID: f.db.ServerID, Kind: store.KindDatabase, Name: "cache", Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.answer(damaged)
+	_, err = f.e.Restore(context.Background(), r, &store.Backup{Status: "success", Filename: "a" + docker.BackupExtension("redis")})
+	if err == nil || !strings.Contains(err.Error(), "the backup file is damaged") {
+		t.Fatalf("got %v", err)
+	}
+	if f.ex.ran("docker stop") || f.ex.ran("docker run") {
+		t.Errorf("the database was stopped for a backup that cannot be read\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+}
+
+// PostgreSQL loads a backup in one transaction, and every large object holds a lock until its end.
+// Where that is more than the server allows, the restore fails with a hint only an administrator of
+// PostgreSQL can read: the way out is added to it.
+func TestRestoreExplainsTooManyLargeObjects(t *testing.T) {
+	f := newFixture(t)
+	f.answer(func(cmd string) (string, bool, error) {
+		if strings.Contains(cmd, "pg_restore") {
+			return "", true, errors.New("exit status 1: ERROR:  out of shared memory\nHINT:  You might need to increase \"max_locks_per_transaction\".")
+		}
+		return "", false, nil
+	})
+	_, err := f.e.Restore(context.Background(), f.db, &store.Backup{Status: "success", Filename: "a.dump.gz"})
+	if err == nil || !strings.Contains(err.Error(), "out of shared memory") || !strings.Contains(err.Error(), "Nothing was changed.") ||
+		!strings.Contains(err.Error(), "ALTER SYSTEM SET max_locks_per_transaction = 1024;") {
+		t.Fatalf("got %v", err)
+	}
+	// any other failure is passed on as it is
+	f = newFixture(t)
+	f.answer(func(cmd string) (string, bool, error) {
+		if strings.Contains(cmd, "pg_restore") {
+			return "", true, errors.New("exit status 1: pg_restore: error: could not read from input file: end of file")
+		}
+		return "", false, nil
+	})
+	_, err = f.e.Restore(context.Background(), f.db, &store.Backup{Status: "success", Filename: "a.dump.gz"})
+	if err == nil || strings.Contains(err.Error(), "large objects") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // ---------------- applications ----------------
 
 // The stop of the previous container is cut off — the deployment is cancelled, the connection
