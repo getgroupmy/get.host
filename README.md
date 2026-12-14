@@ -362,6 +362,20 @@ Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASS
 - **One GET.host per data directory.** A second one started on the same directory exits with a message.
 - **The data directory is private** (mode 700): it holds the database, deploy keys, checkouts of private
   repositories and backups.
+- **Backing up GET.host itself.** What GET.host knows is in its data directory (`~/.gethost` on a Mac,
+  `/var/lib/gethost` on Linux): its database with the projects, settings, variables and keys, and the
+  backups it made of your databases (those of a database on a remote server lie on that server). Back the
+  folder up like any other; Time Machine includes it. A copy made by hand is best taken while GET.host is
+  stopped, so that its database is caught in one piece. Put back in place before the installer runs, the
+  folder brings back every project and setting, and you sign in as before. Docker on a new machine is
+  empty, though: start the proxy on the server's page, deploy the applications again, and deploy each
+  database and restore it from its backup.
+- **Volumes are not in that folder.** The files your applications and services keep (uploads, the
+  repositories of Gitea, the objects in RustFS) and the live data of the databases are held by Docker, on
+  a Mac inside Docker's virtual machine. GET.host backs up databases and nothing else. Copy a volume that
+  matters yourself: `docker volume ls` names them, and
+  `docker run --rm -v NAME:/v:ro -v "$PWD":/out busybox tar czf /out/NAME.tgz -C /v .` writes one into
+  the current folder.
 
 ## API
 
