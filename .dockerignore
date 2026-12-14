@@ -1,0 +1,9 @@
+# Nothing but the sources goes into the image build.
+.git
+.github
+bin
+.dev-data
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

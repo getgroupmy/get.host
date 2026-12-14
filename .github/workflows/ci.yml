@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: vet and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is Apple silicon with the tools of a Mac (bash 3.2, BSD sed, sort and readlink):
+        # the tests run the shell commands GET.host generates, so this is where a GNU-only one shows.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: Vet
+        run: go vet ./...
+      - name: Tests
+        run: go test -race -count=1 ./...
+      - name: Scripts parse with the system's own bash and python
+        run: |
+          for f in scripts/*.sh .github/scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' scripts/smoke-test.py
+      - name: Dashboard script parses
+        run: node --check web/app.js
+      # No Docker runs on these Macs, so this is the Mac without it: the installer, launchd, the dashboard.
+      - name: Installer on a Mac (launchd agent, update, restart after a crash, uninstall)
+        if: runner.os == 'macOS'
+        run: /bin/bash .github/scripts/macos-installer.sh
+
+  linux:
+    name: installer and end to end (Linux, systemd, Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install as a systemd service
+        run: sudo env "PATH=$PATH" ./scripts/install-linux.sh
+      - name: End-to-end check
+        env:
+          GETHOST_EMAIL: ci@example.com
+          GETHOST_PASSWORD: only-for-this-runner
+        # as root, like the service: git lets a user read only repositories of its own
+        run: >
+          sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup
+          --restart-docker 'systemctl restart docker'
+      - name: Update (the installer keeps the port) and stop
+        run: |
+          sudo env "PATH=$PATH" ./scripts/install-linux.sh
+          curl -fsS -o /dev/null http://127.0.0.1:8000/healthz
+          sudo systemctl stop gethost
+          ! curl -fsS -m 3 -o /dev/null http://127.0.0.1:8000/healthz
+      - name: What GET.host and Docker say
+        if: always()
+        run: |
+          sudo journalctl -u gethost --no-pager -n 200 || true
+          sudo docker ps -a || true
+          # a container that could not start keeps the reason
+          sudo docker inspect -f '{{.Name}} {{.State.Status}} {{.State.Error}}' gethost-proxy || true
+          sudo ss -ltnp | grep -E ':(80|443|8000)[[:space:]]' || true
+          sudo journalctl -u docker --no-pager -n 80 || true
+
+  mac-docker:
+    # The Macs with Apple silicon of the CI cannot run a Docker machine; the Intel ones can. Same macOS,
+    # same tools, same Colima as on a Mac mini.
+    name: installer and end to end (Mac, launchd, Colima)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # On a Mac mini these come from Homebrew (README). For Intel Macs Homebrew has no ready-made
+      # packages any more and builds for twenty minutes, so here they come from the projects' releases.
+      - name: Docker in a Colima machine
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          sw_vers
+          echo "virtual machines possible here: $(sysctl -n kern.hv_support)"
+          dl=$(mktemp -d)
+          gh release download --repo lima-vm/lima --pattern 'lima-[0-9]*-Darwin-x86_64.tar.gz' --dir "$dl"
+          gh release download --repo abiosoft/colima --pattern 'colima-Darwin-x86_64' --dir "$dl"
+          gh release download --repo docker/compose --pattern 'docker-compose-darwin-x86_64' --dir "$dl"
+          gh release download --repo docker/buildx --pattern 'buildx-v*.darwin-amd64' --dir "$dl"
+          static=https://download.docker.com/mac/static/stable/x86_64
+          cli=$(curl -fsSL "$static/" | grep -Eo 'docker-[0-9]+\.[0-9]+\.[0-9]+\.tgz' | sort -u -V | tail -n 1)
+          curl -fsSL "$static/$cli" | tar -xz -C "$dl"
+          ls -l "$dl"
+          sudo tar -xzf "$dl"/lima-*-Darwin-x86_64.tar.gz -C /usr/local
+          sudo install -m 755 "$dl/colima-Darwin-x86_64" /usr/local/bin/colima
+          sudo install -m 755 "$dl/docker/docker" /usr/local/bin/docker
+          mkdir -p ~/.docker/cli-plugins
+          install -m 755 "$dl/docker-compose-darwin-x86_64" ~/.docker/cli-plugins/docker-compose
+          install -m 755 "$dl"/buildx-v*.darwin-amd64 ~/.docker/cli-plugins/docker-buildx
+          colima start --vm-type vz --cpu 3 --memory 6
+          docker version
+          docker compose version
+          docker buildx version
+          # A machine that has just started can fail its first look-ups of a registry (seen here: a
+          # timeout of its name server). Wait until an image arrives, so that such a moment is not
+          # taken for a fault of GET.host.
+          n=0
+          until docker pull -q busybox:1.36; do
+            n=$((n + 1))
+            if [ "$n" -ge 12 ]; then echo "::error::the Colima machine cannot pull from Docker Hub"; exit 1; fi
+            sleep 10
+          done
+      - name: Install as a launchd agent
+        run: ./scripts/install-macos.sh
+      # with the Docker machine stopped and started in the middle, which is what a restart of a Mac does
+      - name: End-to-end check
+        timeout-minutes: 30
+        env:
+          GETHOST_EMAIL: ci@example.com
+          GETHOST_PASSWORD: only-for-this-runner
+        run: python3 scripts/smoke-test.py --setup --restart-docker 'colima stop && colima start'
+      - name: What GET.host, Docker and Colima say
+        if: always()
+        run: |
+          tail -n 200 ~/.gethost/logs/gethost.log || true
+          docker ps -a || true
+          colima status || true
+          tail -n 40 ~/.colima/_lima/colima/ha.stderr.log || true
