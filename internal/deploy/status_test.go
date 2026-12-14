@@ -242,7 +242,7 @@ func TestInstallDockerOnceAtATime(t *testing.T) {
 	entered, release := f.blockOn("get.docker.com")
 	first := make(chan error, 1)
 	go func() { first <- f.e.InstallDocker(context.Background(), sv, io.Discard) }()
-	<-entered
+	f.reached(entered, "get.docker.com")
 	if err := f.e.InstallDocker(context.Background(), sv, io.Discard); !errors.Is(err, ErrInstalling) {
 		t.Errorf("a second installation next to the first: %v, want ErrInstalling", err)
 	}
@@ -270,7 +270,7 @@ func TestInterruptedCheckRecordsNothing(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan ServerCheck, 1)
 		go func() { done <- f.e.CheckServer(ctx, sv) }()
-		<-entered
+		f.reached(entered, at)
 		cancel()
 		res := <-done
 		close(release)

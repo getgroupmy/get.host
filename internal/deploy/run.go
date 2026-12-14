@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/getgroupmy/get.host/internal/docker"
 	"github.com/getgroupmy/get.host/internal/executor"
 	"github.com/getgroupmy/get.host/internal/store"
+	"github.com/getgroupmy/get.host/internal/templates"
 )
 
 var q = executor.Quote
@@ -32,6 +35,8 @@ type run struct {
 	log  *logWriter
 	base string // the server's GET.host directory
 	work string // scratch directory of this deployment, removed when it ends
+	// when the helper image could last be pulled (see asker)
+	helperPull time.Time
 }
 
 // areaDir returns <base>/<area>/<name> and refuses anything that could point elsewhere: these
@@ -671,14 +676,21 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 			live = append(live, id)
 		}
 	}
+	// the port to which the proxy sends the requests for the version in place (0: it has no address)
+	oldPort := 0
+	if len(live) > 0 && len(cfg.Domains) > 0 {
+		oldPort = routedPort(ctx, r.ex, live)
+	}
 	portChanged := false
-	if !stopFirst && len(live) > 0 && len(cfg.Domains) > 0 {
+	if !stopFirst && oldPort != 0 && oldPort != cfg.Port {
 		// Both containers answer to the live name while they run side by side, and each brings routes
 		// for its own port: requests would be sent to a port the other one does not listen on.
-		if old := routedPort(ctx, r.ex, live); old != 0 && old != cfg.Port {
-			stopFirst, portChanged = true, true
-		}
+		stopFirst, portChanged = true, true
 	}
+	// Does the version in place answer its requests? Then the new one has to as well before it takes
+	// over (see waitListening). Asked now: with stop-first the old container is down by the time the
+	// new one is asked.
+	answered := cfg.HealthPath == "" && oldPort != 0 && r.answers(ctx, live, oldPort)
 	// Side by side: the new container stays off the live name until it has proven itself. When
 	// nothing answers to the name, there is nobody to protect and it takes the name as it starts.
 	sideBySide := len(live) > 0 && !stopFirst
@@ -732,6 +744,12 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 		return fmt.Errorf("could not record the progress of the deployment: %w", err)
 	}
 	if stopFirst {
+		if err := ctx.Err(); err != nil {
+			// Cancelled before anything was stopped. Asked to stop now, Docker would not be asked at all,
+			// and the failed command would be taken for a stop that was cut off half-way: the one that
+			// answers would be stopped and started again for nothing.
+			return err
+		}
 		if portChanged {
 			r.log.Logf("The port changed: stopping the previous container first (expect a short interruption).")
 		} else {
@@ -775,7 +793,7 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 		}
 		return fmt.Errorf("the container could not be started: %w", err)
 	}
-	if err := r.waitHealthy(ctx, newName, cfg); err != nil {
+	if err := r.waitHealthy(ctx, newName, cfg, answered); err != nil {
 		if ctx.Err() == nil {
 			r.log.Logf("The new container did not become healthy — its last log lines:")
 			c, cancel := cleanup()
@@ -890,10 +908,9 @@ func routedPort(ctx context.Context, ex executor.Executor, ids []string) int {
 }
 
 const (
-	maxStartup    = time.Hour // however much time a health check allows itself
-	stablePolls   = 5         // consecutive good polls before a container without health check counts as up
-	maxRestarts   = 3
-	probeAttempts = 30
+	maxStartup  = time.Hour // however much time a health check allows itself
+	stablePolls = 5         // consecutive good polls before a container without health check counts as up
+	maxRestarts = 3
 )
 
 // pollEvery is how often a starting container is looked at, startupWait how long one may take whose
@@ -901,7 +918,23 @@ const (
 var (
 	pollEvery   = 2 * time.Second
 	startupWait = 5 * time.Minute
+	// sayEvery is how often a wait for an answer says that it still goes on.
+	sayEvery = time.Minute
+	// answerWait is how long the port of a new version is waited for where nothing answered before it:
+	// at the first deployment of an application, and for one that serves no requests and has an address
+	// all the same (the dashboard gives every application one). Nothing is lost if it never opens, so
+	// that is no failure then; but most applications listen within this time, and their deployment is
+	// over when they answer.
+	answerWait = time.Minute
 )
+
+// crashGrace is how long a container of a compose project with several of them may go on restarting
+// before that counts as crashing. It may be waiting for another one: an application that gives up
+// because its database is still setting itself up, and that Docker starts again until the database
+// answers. Docker starts a container that ends at once again within a tenth of a second and doubles
+// the wait each time, so three restarts are over in seconds — long before a MySQL on an empty volume
+// accepts connections.
+var crashGrace = 2 * time.Minute
 
 // containerState is what docker inspect says about a starting container.
 type containerState struct {
@@ -942,10 +975,15 @@ func parseState(s string) (containerState, bool) {
 
 // verdict judges a starting container: done (it is up), failed (with a reason) or still undecided.
 func (s containerState) verdict() (up bool, failure string) {
+	return s.verdictIf(s.Restarts >= maxRestarts)
+}
+
+// verdictIf is verdict for a caller that says itself whether the restarts so far are a crash.
+func (s containerState) verdictIf(crashing bool) (up bool, failure string) {
 	switch {
 	case s.Status == "exited" || s.Status == "dead":
 		return false, fmt.Sprintf("the container exited during startup (exit code %d)", s.ExitCode)
-	case s.Restarts >= maxRestarts:
+	case crashing:
 		return false, fmt.Sprintf("the container keeps crashing (restarted %d times)", s.Restarts)
 	case s.Health == "unhealthy":
 		return false, "the container's health check reports unhealthy"
@@ -1036,47 +1074,395 @@ func healthBudget(raw string) time.Duration {
 	return hc.StartPeriod + time.Duration(hc.Retries+1)*(hc.Interval+hc.Timeout) + time.Minute
 }
 
-func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.AppConfig) error {
+// waitHealthy waits until a new container of an application is up and, where requests are sent to it,
+// answers. mustAnswer says that the version it replaces accepts connections on its port: see
+// waitListening.
+func (r *run) waitHealthy(ctx context.Context, container string, cfg *docker.AppConfig, mustAnswer bool) error {
 	r.log.Logf("Waiting for the container to become healthy…")
 	if err := r.waitRunning(ctx, container); err != nil {
 		return err
 	}
 	if cfg.HealthPath == "" {
-		return nil
-	}
-	target := fmt.Sprintf("http://%s:%d%s", container, cfg.Port, cfg.HealthPath)
-	wget := "wget -q -O /dev/null -T 3 " + q(target)
-	var probe string
-	switch {
-	case r.quiet(ctx, "docker exec "+docker.ProxyContainer+" true", nil) == nil:
-		probe = "docker exec " + docker.ProxyContainer + " " + wget // the proxy is on the same network
-	case r.quiet(ctx, fmt.Sprintf("docker image inspect %[1]s >/dev/null 2>&1 || docker pull -q %[1]s >/dev/null 2>&1", docker.HelperImage), nil) == nil:
-		probe = fmt.Sprintf("docker run --rm --network %s %s %s %s", docker.Network, docker.LocalNames, docker.HelperImage, wget)
-	default:
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if len(cfg.Domains) == 0 || cfg.Port == 0 {
+			return nil // nothing is sent to it through the proxy
 		}
+		return r.waitListening(ctx, container, cfg.Port, mustAnswer, time.Time{}, waitStart{})
+	}
+	const wget = "wget -q -O /dev/null -T 3 "
+	r.log.Logf("Health check: GET %s on port %d", cfg.HealthPath, cfg.Port)
+	err := r.untilItAnswers(ctx, asking{
+		container: container,
+		trial:     wget + fmt.Sprintf("http://127.0.0.1:%d/ping", docker.ProxyPingPort),
+		question:  wget + q(fmt.Sprintf("http://%s:%d%s", container, cfg.Port, cfg.HealthPath)),
+		wait:      startupWait,
+		must:      true, // whoever sets a path wants it answered
+	})
+	switch {
+	case err == nil:
+		r.log.Logf("Health check passed.")
+		return nil
+	case errors.Is(err, errNowhere):
 		r.log.Logf("WARNING: skipping the HTTP health check: it needs the proxy to run, or the %s image.", docker.HelperImage)
 		return nil
+	case errors.Is(err, errNoAnswer):
+		return fmt.Errorf("health check failed: %s did not answer with a success status on port %d within %v", cfg.HealthPath, cfg.Port, waitedFor(err))
 	}
-	r.log.Logf("Health check: GET %s on port %d", cfg.HealthPath, cfg.Port)
-	for i := 0; i < probeAttempts; i++ {
-		if r.quiet(ctx, probe, nil) == nil {
-			r.log.Logf("Health check passed.")
-			return nil
+	return err
+}
+
+// asker tells how to put a question to an application from where the proxy asks it: from the proxy's
+// own container, which is on the network of the applications and has the tools, or, where no proxy
+// runs, from the helper image on that network. What it returns turns a question (a command to run
+// there) into the command that puts it (see put). nil means that there is nowhere to ask from.
+//
+// trial is the tool asking the proxy itself, where the answer is known. Whether the proxy runs, and
+// whether its image still brings the tool, shows there — a proxy that is merely there would have
+// every application fail its check on the day the tool is not.
+func (r *run) asker(ctx context.Context, trial string) (func(question string) string, error) {
+	yesOrNo := func(question string) string { return q(question + " >/dev/null 2>&1 && echo yes || echo no") }
+	fromProxy := "docker exec " + docker.ProxyContainer + " sh -c "
+	if yes, _ := r.put(ctx, fromProxy+yesOrNo(trial)); yes {
+		return func(question string) string { return fromProxy + yesOrNo(question) }, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// The helper image is pulled where it is not on the server — once a minute at most: while the proxy
+	// is away a place to ask from is looked for every few seconds, and a registry that cannot be reached
+	// may take long to say so.
+	helper := "docker image inspect " + docker.HelperImage + " >/dev/null 2>&1"
+	if time.Since(r.helperPull) >= time.Minute {
+		r.helperPull = time.Now()
+		helper += " || docker pull -q " + docker.HelperImage + " >/dev/null 2>&1"
+	}
+	if r.quiet(ctx, helper, nil) == nil {
+		// tried as well: a Docker that cannot start a container from it must not be asked for minutes
+		fromHelper := fmt.Sprintf("docker run --rm --network %s %s %s sh -c ", docker.Network, docker.LocalNames, docker.HelperImage)
+		if yes, _ := r.put(ctx, fromHelper+yesOrNo("true")); yes {
+			return func(question string) string { return fromHelper + yesOrNo(question) }, nil
 		}
-		if out, err := r.ex.Output(ctx, "docker inspect -f "+inspectState+" "+q(container)); err == nil {
-			if st, ok := parseState(out); ok {
-				if _, failure := st.verdict(); failure != "" {
-					return fmt.Errorf("%s", failure)
-				}
+	}
+	return nil, ctx.Err()
+}
+
+// put runs a command made by asker. Such a command prints "yes" or "no"; one that prints neither
+// could not put its question (the proxy it was to ask from was stopped meanwhile, say), which says
+// nothing about the application.
+func (r *run) put(ctx context.Context, probe string) (yes, asked bool) {
+	out, err := r.ex.Output(ctx, probe)
+	if err != nil {
+		return false, false
+	}
+	switch lastLine(out) {
+	case "yes":
+		return true, true
+	case "no":
+		return false, true
+	}
+	return false, false
+}
+
+// How a port is asked for (see asker).
+const askPort = "nc -z -w 3 "
+
+func askPortTrial() string { return askPort + fmt.Sprintf("127.0.0.1 %d", docker.ProxyPingPort) }
+
+// answers tells whether one of the given containers accepts connections on a port right now. Before
+// the answer is no, it is asked a second time a moment later: an application that answers its
+// requests must not be taken for one that serves none because it was busy for a second.
+func (r *run) answers(ctx context.Context, ids []string, port int) bool {
+	out, err := r.ex.Output(ctx, "docker inspect -f '{{.Name}}' "+strings.Join(quoteAll(ids), " "))
+	if err != nil {
+		return false
+	}
+	ask, err := r.asker(ctx, askPortTrial())
+	if err != nil || ask == nil {
+		return false
+	}
+	for try := 0; try < 2; try++ {
+		if try > 0 && sleep(ctx, pollEvery) != nil {
+			return false
+		}
+		for _, name := range strings.Fields(out) {
+			if yes, _ := r.put(ctx, ask(askPort+fmt.Sprintf("%s %d", q(strings.TrimPrefix(name, "/")), port))); yes {
+				return true
 			}
 		}
-		if err := sleep(ctx, 3*time.Second); err != nil {
+	}
+	return false
+}
+
+// asking is one wait for an answer (see untilItAnswers).
+type asking struct {
+	container string        // the container that is to answer, by Docker's name for it
+	trial     string        // the tool asking the proxy itself (see asker)
+	question  string        // the tool asking the container
+	wait      time.Duration // how long to go on asking
+	// how long to go on asking once the container has been started again meanwhile (0: no longer than
+	// wait). Whether one that gives up and is started again by Docker settles or keeps giving up shows
+	// only over some restarts.
+	longer time.Duration
+	// The answer decides the deployment. A place to ask from that is missing when the wait begins is then
+	// looked for until the time is over, as one that goes missing later on: it could be had a moment ago
+	// (the proxy is started again, say). Otherwise that is no more than a line in the log, at once.
+	must     bool
+	start    waitStart
+	graceEnd time.Time // restarts seen until then are no crash yet (see crashGrace); the zero time: three are
+	waiting  func()    // called before the first wait: a container that answers at once is not worth a line in the log
+}
+
+// waitStart is where a wait for an answer begins: when (the zero time: now), and how often Docker had
+// restarted the container by then (if counted; otherwise the first look in the wait says). The
+// containers of a service share the time it has, and what they do in it counts from its start: one may
+// restart while another is asked.
+type waitStart struct {
+	at       time.Time
+	restarts int
+	counted  bool
+}
+
+// What untilItAnswers returns when the answer did not come.
+var (
+	errNoAnswer = errors.New("no answer")           // asked until the time was over (always as a noAnswer)
+	errNowhere  = errors.New("nowhere to ask from") // neither the proxy nor the helper image could put the question
+)
+
+// noAnswer is errNoAnswer with the time that was waited.
+type noAnswer struct{ after time.Duration }
+
+func (e noAnswer) Error() string        { return fmt.Sprintf("no answer after %v", e.after) }
+func (e noAnswer) Is(target error) bool { return target == errNoAnswer }
+
+// waitedFor returns how long an answer was waited for, from the error that says that it did not come.
+func waitedFor(err error) time.Duration {
+	var na noAnswer
+	errors.As(err, &na)
+	return na.after
+}
+
+// A wait of minutes does not end because the server was out of reach for a moment (an SSH connection
+// that is made anew, a Docker that is busy): only looks at the container that have failed for lostFor,
+// maxLostLooks of them at least, end it. Not a number of looks alone: the SSH executor gives the failure
+// to connect back for some seconds without trying again, and looks a few seconds apart would all see
+// that one failure.
+const maxLostLooks = 3
+
+var lostFor = 30 * time.Second
+
+// containerGone tells whether a look at a container failed because there is no such container (any more).
+func containerGone(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "no such object") || strings.Contains(s, "no such container")
+}
+
+// untilItAnswers asks a container until it says yes: nil once it did, a noAnswer when the time is
+// over, errNowhere when no question could be put at all. While it waits, the log says once a minute
+// that the wait goes on, and for how long it may.
+//
+// The container is watched meanwhile. One that gives up again and again is not waited for until the
+// time is over, and one that is gone is not waited for at all. Restarts from before this wait are not
+// held against it: it may have been started again while a database it needs was setting itself up
+// (see crashGrace).
+//
+// A question that could not be put says nothing about the container (see put): the next one goes to
+// another place to ask from, at once. Where there is none at the moment (the proxy was stopped, and
+// the helper image cannot be had), one is looked for again at every turn until the time is over — a
+// "no" heard before is not undone by a question that cannot be put after it.
+func (r *run) untilItAnswers(ctx context.Context, a asking) error {
+	ask, err := r.asker(ctx, a.trial)
+	if err != nil {
+		return err
+	}
+	if ask == nil && !a.must {
+		return errNowhere
+	}
+	state := func() (containerState, error) {
+		out, err := r.ex.Output(ctx, "docker inspect -f "+inspectState+" "+q(a.container))
+		if err != nil {
+			return containerState{}, err
+		}
+		st, ok := parseState(out)
+		if !ok {
+			return st, fmt.Errorf("unexpected docker inspect output %q", out)
+		}
+		return st, nil
+	}
+	start := a.start.at
+	if start.IsZero() {
+		start = time.Now()
+	}
+	waited, heard, told, toldLost := false, false, false, false
+	lost, lostSince, lostErr := 0, time.Time{}, error(nil)
+	// lose counts a look at the container that failed (begun at at), and tells whether that ends the
+	// wait: where the container is gone, or where the looks have failed for long enough (see lostFor).
+	lose := func(at time.Time, err error) bool {
+		if lost == 0 {
+			lostSince = at
+		}
+		lost, lostErr = lost+1, err
+		return containerGone(err) || ctx.Err() != nil || (lost >= maxLostLooks && time.Since(lostSince) >= lostFor)
+	}
+	before, counted := a.start.restarts, a.start.counted
+	if !counted {
+		// What it was restarted before the wait is not held against it. A look that fails may have found
+		// the server out of reach for a moment: the first look that works counts instead.
+		first := time.Now()
+		if st, err := state(); err == nil {
+			before, counted = st.Restarts, true
+		} else if lose(first, err) {
 			return err
 		}
 	}
-	return fmt.Errorf("health check failed: %s did not answer with a success status on port %d", cfg.HealthPath, cfg.Port)
+	wait := a.wait
+	var restarts restartWatch
+	said, lastLook := time.Now(), time.Now()
+	if a.start.counted {
+		// The count was taken when the time of the service began: what restarts the first look shows have
+		// happened since then — maybe while another container was asked, and before graceEnd.
+		lastLook = start
+	}
+	// putIt asks from where ask says, and forgets that place if the question could not be put there.
+	putIt := func() bool {
+		yes, asked := r.put(ctx, ask(a.question))
+		heard = heard || asked
+		if !asked {
+			ask = nil
+		}
+		return yes
+	}
+	for {
+		if ask != nil && putIt() {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !waited {
+			waited = true
+			if a.waiting != nil {
+				a.waiting()
+			}
+		}
+		if now := time.Now(); now.Sub(said) >= sayEvery && now.Before(start.Add(wait)) {
+			said = now
+			r.log.Logf("Still no answer after %v; waiting for up to %v.", now.Sub(start).Round(time.Second), wait)
+		}
+		looked := time.Now()
+		if st, err := state(); err != nil {
+			// The container is gone, or the server cannot be reached: then there is nothing to wait for —
+			// unless it was out of reach for a moment only.
+			if lose(looked, err) {
+				return err
+			}
+		} else {
+			lost = 0
+			if !counted {
+				before, counted = st.Restarts, true
+			}
+			st.Restarts = max(st.Restarts-before, 0)
+			crashing := restarts.crashing(st.Restarts, lastLook, a.graceEnd.IsZero(), a.graceEnd)
+			lastLook = looked
+			if _, failure := st.verdictIf(crashing); failure != "" {
+				return errors.New(failure)
+			}
+			if st.Restarts > 0 && a.longer > wait {
+				wait = a.longer
+				r.log.Logf("The container was started again meanwhile: waiting for up to %v, to see whether it settles.", wait)
+			}
+		}
+		if ask == nil {
+			// Look for another place to ask from, and ask there at once: the answer is then known when
+			// the time is over.
+			if ask, err = r.asker(ctx, a.trial); err != nil {
+				return err
+			}
+			switch {
+			case ask != nil:
+				if putIt() {
+					return nil
+				}
+			case lost > 0:
+				// the look at the container failed as well: it is not the proxy or the image
+				if !toldLost {
+					toldLost = true
+					r.log.Logf("Docker on the server cannot be reached at the moment (%v): trying again.", lostErr)
+				}
+			case !told:
+				told = true
+				r.log.Logf("The question cannot be put at the moment: neither the proxy nor the %s image can ask. Trying again until the time is over.", docker.HelperImage)
+			}
+		}
+		if time.Now().After(start.Add(wait)) {
+			if lost > 0 {
+				// the time is over while the server is out of reach: that is the reason, not the port or the
+				// proxy — and a container whose time began just now is not taken for one that was asked
+				return lostErr
+			}
+			if !heard {
+				return errNowhere
+			}
+			return noAnswer{wait}
+		}
+		if err := sleep(ctx, pollEvery); err != nil {
+			return err
+		}
+	}
+}
+
+// waitListening waits until a container accepts connections on the port to which the proxy sends its
+// requests. A container that runs is not yet one that answers. It may take a minute to open its port,
+// listen on another port than its settings name or on localhost only, or give up after half a minute
+// and be started again: each of these was a deployment that succeeded, with "Bad Gateway" at its
+// address — and, for an application that was replaced, with the version that did answer stopped.
+//
+// must says that it has to: the version it replaces answers there. Then a port that stays closed is a
+// failure. Otherwise there is nothing to lose, and the application may be one that serves no requests
+// at all — a worker, to which the dashboard gave an address like to every application: the port is
+// waited for a shorter time (answerWait), and the log says what follows from a closed one. A container
+// that is started again meanwhile is watched for as long as one that has to answer, though: one that
+// gives up again and again fails here, too.
+//
+// graceEnd and start are as in asking.
+func (r *run) waitListening(ctx context.Context, container string, port int, must bool, graceEnd time.Time, start waitStart) error {
+	wait, longer := startupWait, time.Duration(0)
+	if !must {
+		wait, longer = min(startupWait, answerWait), startupWait
+	}
+	waited := false
+	err := r.untilItAnswers(ctx, asking{
+		container: container,
+		trial:     askPortTrial(),
+		question:  askPort + fmt.Sprintf("%s %d", q(container), port),
+		wait:      wait,
+		longer:    longer,
+		must:      must,
+		start:     start,
+		graceEnd:  graceEnd,
+		waiting: func() {
+			waited = true
+			r.log.Logf("Waiting for port %d to accept connections…", port)
+		},
+	})
+	const toCheck = "The application has to listen on that port, and on all interfaces (0.0.0.0) rather than on localhost alone; " +
+		"if it listens on another port, set that one in its settings"
+	switch {
+	case err == nil:
+		if waited {
+			r.log.Logf("Port %d accepts connections.", port)
+		}
+		return nil
+	case errors.Is(err, errNowhere):
+		r.log.Logf("WARNING: not checked whether port %d accepts connections: that needs the proxy to run, or the %s image.", port, docker.HelperImage)
+		return nil
+	case errors.Is(err, errNoAnswer) && must:
+		return fmt.Errorf("nothing accepts connections on port %d after %v. %s", port, waitedFor(err), toCheck)
+	case errors.Is(err, errNoAnswer):
+		r.log.Logf("WARNING: nothing accepts connections on port %d after %v, so requests to this application's address get \"Bad Gateway\" "+
+			"until something does. %s. An application that serves no requests (a worker, a bot) needs no address: remove its domains in "+
+			"the settings, and its deployments no longer wait for the port.", port, waitedFor(err), toCheck)
+		return nil
+	}
+	return err
 }
 
 // keptHistory is how far back the deployments are read to find the builds to keep.
@@ -1146,6 +1532,9 @@ type composeSpec struct {
 	vars    map[string]string // available as ${VAR} in the compose file
 	inject  bool              // also set vars as environment of the main service
 	build   bool              // build images of services that have a build section
+	// the main service is known to serve requests (see servesRequests): its port has to answer, at the
+	// first deployment too (see waitListening)
+	serves bool
 }
 
 // composeApp deploys an application whose repository brings its own compose file. The checkout is
@@ -1344,6 +1733,10 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 			stopFirst = true
 		}
 	}
+	// Does what answers for the address now accept connections? Then the main service has to as well
+	// (see waitListening). Asked before anything changes: compose stops the containers that it creates
+	// anew, and with stop-first the previous container is down by the time the service is asked.
+	mustAnswer := routed && c.port > 0 && (c.serves || r.composeAnswered(ctx))
 	fresh := false // the project had no containers before this deployment
 	keepPrevious := func() {
 		if len(previousRunning) == 0 {
@@ -1422,14 +1815,39 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		keepPrevious()
 		return err
 	}
-	err = r.waitCompose(ctx, project, restartsBefore)
+	graceEnd := time.Now().Add(crashGrace)
+	err = r.waitCompose(ctx, project, restartsBefore, graceEnd)
+	if err == nil {
+		// The services are up, and come back with Docker from now on (see startWithDocker): most of them
+		// once the port has been asked, as a job that still runs (a migration) would be started again each
+		// time it ends, and the wait for the port gives it the time to finish.
+		without := model.WithoutRestartPolicy()
+		if routed && c.port > 0 {
+			// The service that has the address is no job: it serves the requests. Like the container of an
+			// application it comes back with Docker from the start — also while its port is waited for, when
+			// it may give up on a database that is not ready yet, and is to be started again.
+			if slices.Contains(without, main) {
+				set := r.startWithDocker(ctx, []string{main})
+				without = slices.DeleteFunc(without, func(s string) bool { return slices.Contains(set, s) })
+			}
+			// the containers run: do those that the proxy sends the requests to answer them?
+			err = r.mainAnswers(ctx, project, main, c.port, mustAnswer, graceEnd)
+		}
+		// Also where the port did not answer, and the services go on running all the same — unless the
+		// previous container takes over again (see keepPrevious) — and where the deployment was cancelled
+		// meanwhile: what runs goes on running.
+		if err == nil || len(previousRunning) == 0 {
+			cl, cancel := cleanup()
+			r.startWithDocker(cl, without)
+			cancel()
+		}
+	}
 	r.quiet(ctx, fmt.Sprintf(`docker ps -a --filter label=%s=%s --format 'table {{.Label "%s"}}\t{{.State}}\t{{.Status}}'`,
 		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel), r.log)
 	if err != nil {
 		keepPrevious()
 		return err
 	}
-	r.startWithDocker(ctx, model)
 	if previous != "" {
 		// The services are up and answer for the domains: the single container has been replaced.
 		// As in rollout, this is finished even if the deployment is cancelled right now.
@@ -1444,16 +1862,98 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 	return nil
 }
 
-// startWithDocker sees to it that the services of a compose project come back when Docker does, as
-// after a restart of the machine. Every other container GET.host starts has a restart policy for
-// that; compose leaves a service down for which its file names none. The policy goes to what still
-// runs now that the project is up: a container that has ended by now is a job, and so is a service
-// that another one waits for to complete. Where the compose file says anything about restarts,
-// "no" included, it is left at that.
-func (r *run) startWithDocker(ctx context.Context, model *docker.ComposeModel) {
-	names := model.WithoutRestartPolicy()
+// composeOneOff is the label by which compose tells the containers it starts for a single command
+// (docker compose run) from those of the services: "True" on the former.
+const composeOneOff = "com.docker.compose.oneoff"
+
+// composeAnswered tells whether what answers for the address of a compose project before its
+// deployment accepts connections on the port to which the proxy sends the requests: what of the
+// application runs on the proxy's network — the containers of the service that had the address (it
+// may be another one than now), or the single container that the application ran as until now.
+func (r *run) composeAnswered(ctx context.Context) bool {
+	out, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -q --filter label=%s=%s --filter network=%s", docker.LabelResource, r.r.UUID, docker.IngressNetwork))
+	ids := strings.Fields(out)
+	if err != nil || len(ids) == 0 {
+		return false
+	}
+	port := routedPort(ctx, r.ex, ids)
+	return port != 0 && r.answers(ctx, ids, port)
+}
+
+// mainAnswers waits until the containers of a compose project's main service accept connections on
+// the port to which the proxy sends their requests. must is as in waitListening: what answered for
+// the address before this deployment did (see composeAnswered), or the service is one that is known
+// to serve requests.
+//
+// Each container is asked under its own name. The names GET.host gives the service are shared: by
+// its replicas, and by the single container of an application that ran without compose until this
+// deployment and keeps answering while the project starts — asked under such a name, that container
+// would answer for a service that does not. The containers share the time the service has: a second
+// one is not given all of it again.
+func (r *run) mainAnswers(ctx context.Context, project, main string, port int, must bool, graceEnd time.Time) error {
+	out, err := r.ex.Output(ctx, fmt.Sprintf(`docker ps -a --filter label=%s=%s --format '{{.Label "%s"}}|{{.Label "%s"}}|{{.State}}|{{.Names}}'`,
+		docker.ComposeProjectLabel, project, docker.ComposeServiceLabel, composeOneOff))
+	if err != nil {
+		return err
+	}
+	var names []string
+	containers := 0
+	for _, line := range strings.Split(out, "\n") {
+		p := strings.SplitN(strings.TrimSpace(line), "|", 4)
+		if len(p) != 4 {
+			continue
+		}
+		containers++
+		if p[0] == main && p[1] != "True" && (p[2] == "running" || p[2] == "restarting") {
+			names = append(names, p[3])
+		}
+	}
 	if len(names) == 0 {
-		return
+		if !must {
+			r.log.Logf(`WARNING: service %s has no running container, so requests to its address get "Bad Gateway".`, main)
+			return nil
+		}
+		return fmt.Errorf("service %s has no running container, so nothing answers at its address", main)
+	}
+	if containers == 1 {
+		graceEnd = time.Time{} // it waits for no other container (see crashGrace)
+	}
+	start := time.Now()
+	restarts := map[string]int{} // of each container when the time of the service began
+	if out, err := r.ex.Output(ctx, "docker inspect -f '{{.Name}}|{{.RestartCount}}' "+strings.Join(quoteAll(names), " ")); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			name, count, _ := strings.Cut(strings.TrimSpace(line), "|")
+			if n, err := strconv.Atoi(count); err == nil {
+				restarts[strings.TrimPrefix(name, "/")] = n
+			}
+		}
+	}
+	for _, name := range names {
+		n, counted := restarts[name]
+		if err := r.waitListening(ctx, name, port, must, graceEnd, waitStart{at: start, restarts: n, counted: counted}); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.log.Logf("Service %s does not answer — its last log lines:", main)
+			cl, cancel := cleanup()
+			r.ex.Run(cl, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
+			cancel()
+			return fmt.Errorf("service %s: %w", main, err)
+		}
+	}
+	return nil
+}
+
+// startWithDocker sees to it that services of a compose project come back when Docker does, as after a
+// restart of the machine, and returns those that had containers to give the policy to. Every other
+// container GET.host starts has a restart policy for that; compose leaves a service down for which its
+// file names none. names are such services (see ComposeModel.WithoutRestartPolicy): a service that
+// another one waits for to complete is a job, and none of them. The policy goes to what of them runs
+// now: a container that has ended is a job as well. Where the compose file says anything about
+// restarts, "no" included, it is left at that.
+func (r *run) startWithDocker(ctx context.Context, names []string) (set []string) {
+	if len(names) == 0 {
+		return nil
 	}
 	out, err := r.ex.Output(ctx, docker.StartWithDocker(r.r.UUID, names))
 	if err != nil {
@@ -1461,12 +1961,13 @@ func (r *run) startWithDocker(ctx context.Context, model *docker.ComposeModel) {
 			r.log.Logf("WARNING: could not set a restart policy for %s (%v): what the compose file gives none stays down after a restart of Docker or of the machine.",
 				strings.Join(names, ", "), err)
 		}
-		return
+		return nil
 	}
-	if set := strings.Fields(out); len(set) > 0 {
+	if set = strings.Fields(out); len(set) > 0 {
 		r.log.Logf(`The compose file names no restart policy for %s: set to "unless-stopped", as for every application, so that Docker starts it again after a restart of the machine. Write restart: "no" for a service that is meant to end.`,
 			strings.Join(set, ", "))
 	}
+	return set
 }
 
 // broughtAlong returns the labels for the proxy that are not among the given ones.
@@ -1524,10 +2025,33 @@ func (r *run) composeRestarts(ctx context.Context, project string) (counts map[s
 	return counts, true
 }
 
+// restartWatch follows the restarts of one container of a compose project while the project starts.
+type restartWatch struct {
+	count int       // restarts since the deployment began, as last seen
+	since time.Time // the latest of them happened after this moment
+	told  bool      // the log has said that the container restarts
+}
+
+// crashing takes what a look at the container showed (its restarts since the deployment began) and
+// tells whether it is crashing. lastLook is when the look before this one was taken: what this one
+// shows for the first time has happened since then.
+//
+// The only container of its project waits for no other: three restarts are a crash. Next to others,
+// a container may be waiting for one of them (see crashGrace), and is crashing when it restarts
+// again after the time they were given.
+func (w *restartWatch) crashing(restarts int, lastLook time.Time, alone bool, graceEnd time.Time) bool {
+	if restarts > w.count {
+		w.count, w.since = restarts, lastLook
+	}
+	return restarts >= maxRestarts && (alone || w.since.After(graceEnd))
+}
+
 // waitCompose waits until every container of a compose project is up. Containers that finished
 // with exit code 0 (migrations, one-off setup jobs) count as done. restartsBefore holds the restart
 // counts from before the deployment (see composeRestarts): only restarts since then are crashes now.
-func (r *run) waitCompose(ctx context.Context, project string, restartsBefore map[string]int) error {
+// graceEnd is when the time is over that a container has for restarting while it waits for another
+// one (see crashGrace).
+func (r *run) waitCompose(ctx context.Context, project string, restartsBefore map[string]int, graceEnd time.Time) error {
 	r.log.Logf("Waiting for the services to come up…")
 	ids := fmt.Sprintf(`ids=$(docker ps -aq --filter label=%s=%s); [ -z "$ids" ] || `, docker.ComposeProjectLabel, project)
 	list := ids + "docker inspect -f " + composeStates + " $ids"
@@ -1541,48 +2065,72 @@ func (r *run) waitCompose(ctx context.Context, project string, restartsBefore ma
 	deadline := time.Now().Add(budget)
 	stable := 0
 	lastRestarts := -1
+	seen := map[string]*restartWatch{}
+	startedAnew := map[string]bool{} // containers whose count of restarts began at zero again
+	lastLook := time.Now()
 	for {
+		looked := time.Now()
 		out, err := r.ex.Output(ctx, list)
 		if err != nil {
 			return err
 		}
-		allUp, restarts, lines := true, 0, 0
-		var waiting [][2]string // service and container of what is not up yet
+		var rows [][]string
 		for _, line := range strings.Split(out, "\n") {
-			p := strings.SplitN(strings.TrimSpace(line), "|", 4)
-			if len(p) != 4 {
-				continue
+			if p := strings.SplitN(strings.TrimSpace(line), "|", 4); len(p) == 4 {
+				rows = append(rows, p)
 			}
-			lines++
+		}
+		if len(rows) == 0 {
+			return fmt.Errorf("docker compose started no containers")
+		}
+		allUp, restarts := true, 0
+		var waiting [][2]string // service and container of what is not up yet
+		for _, p := range rows {
 			st, ok := parseState(p[3])
 			if !ok {
 				continue
 			}
-			// a count below the earlier one was reset: the container was started anew
-			if before, known := restartsBefore[p[0]]; known && st.Restarts >= before {
-				st.Restarts -= before
+			// A count below the earlier one was reset: the container was started anew, and what it
+			// counts from then on are restarts of this deployment — also once it passes the earlier count.
+			if before, known := restartsBefore[p[0]]; known && !startedAnew[p[0]] {
+				if st.Restarts >= before {
+					st.Restarts -= before
+				} else {
+					startedAnew[p[0]] = true
+				}
 			}
 			restarts += st.Restarts
 			if st.Status == "exited" && st.ExitCode == 0 {
 				continue // a job that completed
 			}
-			up, failure := st.verdict()
+			name := strings.TrimPrefix(p[2], "/")
+			was := seen[p[0]]
+			if was == nil {
+				was = &restartWatch{}
+				seen[p[0]] = was
+			}
+			up, failure := st.verdictIf(was.crashing(st.Restarts, lastLook, len(rows) == 1, graceEnd))
 			if failure != "" {
-				name := strings.TrimPrefix(p[2], "/")
 				r.log.Logf("Service %s failed — its last log lines:", p[1])
 				c, cancel := cleanup()
 				r.ex.Run(c, "docker logs --tail 40 "+q(name)+" 2>&1", r.log)
 				cancel()
 				return fmt.Errorf("service %s: %s", p[1], failure)
 			}
+			if st.Restarts >= maxRestarts && !was.told {
+				was.told = true
+				r.log.Logf("Service %s has restarted %d times so far. It may be waiting for another service that is still starting (a database, "+
+					"for one): it fails the deployment only if it is still restarting %v after the start. Its last log lines:", p[1], st.Restarts, crashGrace)
+				c, cancel := cleanup()
+				r.ex.Run(c, "docker logs --tail 15 "+q(name)+" 2>&1", r.log)
+				cancel()
+			}
 			if !up || st.Health == "starting" {
 				allUp = false
-				waiting = append(waiting, [2]string{p[1], strings.TrimPrefix(p[2], "/")})
+				waiting = append(waiting, [2]string{p[1], name})
 			}
 		}
-		if lines == 0 {
-			return fmt.Errorf("docker compose started no containers")
-		}
+		lastLook = looked
 		if restarts != lastRestarts {
 			stable, lastRestarts = 0, restarts
 		}
@@ -1640,8 +2188,24 @@ func (r *run) service(ctx context.Context) error {
 	}
 	return r.composeProject(ctx, composeSpec{
 		genDir: dir, dir: dir, file: "docker-compose.yml", service: cfg.MainService,
-		port: port, domains: cfg.Domains, vars: vars,
+		port: port, domains: cfg.Domains, vars: vars, serves: servesRequests(cfg),
 	})
+}
+
+// servesRequests tells whether the main service of a service is known to serve requests: that of a
+// one-click service as it came. One whose compose file or main service has been changed since may be
+// anything, as may one written by hand. What it came with is noted when it is made (FromTemplate): the
+// template itself may have changed since, with a later version of GET.host.
+func servesRequests(cfg *docker.ServiceConfig) bool {
+	if cfg.Template == "" {
+		return false
+	}
+	if cfg.FromTemplate != "" {
+		return docker.TemplateDigest(cfg.Compose, cfg.MainService) == cfg.FromTemplate
+	}
+	// made before that was noted: as its template is now
+	t, ok := templates.Get(cfg.Template)
+	return ok && cfg.Compose == t.Compose && cfg.MainService == t.MainService
 }
 
 // ---------------- databases ----------------

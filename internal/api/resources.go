@@ -377,6 +377,7 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 				return
 			}
 			c.Template, c.Compose, c.MainService = t.ID, t.Compose, t.MainService
+			c.FromTemplate = docker.TemplateDigest(t.Compose, t.MainService)
 			if c.Port == 0 {
 				c.Port = t.Port
 			}
@@ -384,7 +385,7 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 				name = t.Name
 			}
 		} else {
-			c.Template = ""
+			c.Template, c.FromTemplate = "", ""
 		}
 		if name == "" {
 			name = "service"
@@ -559,7 +560,7 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 				fail(w, err)
 				return
 			}
-			c.Template = old.Template
+			c.Template, c.FromTemplate = old.Template, old.FromTemplate
 			if err := c.Validate(); err != nil {
 				fail(w, err)
 				return

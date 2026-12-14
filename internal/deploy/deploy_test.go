@@ -20,6 +20,9 @@ import (
 
 // ---------------- helpers ----------------
 
+// probeEnd is how a command ends that asks a container something and prints "yes" or "no" (see asker).
+const probeEnd = ` >/dev/null 2>&1 && echo yes || echo no'`
+
 // fakeExec stands in for a server: it records commands and answers them with a handler.
 type fakeExec struct {
 	mu     sync.Mutex
@@ -38,6 +41,9 @@ func (f *fakeExec) Run(ctx context.Context, cmd string, out io.Writer) error {
 	var err error
 	if h != nil {
 		text, err = h(ctx, cmd)
+	}
+	if err == nil && text == "" && strings.HasSuffix(cmd, probeEnd) {
+		text = "yes\n" // what is asked answers, unless a test says otherwise
 	}
 	if out != nil && text != "" {
 		io.WriteString(out, text)
@@ -260,6 +266,21 @@ func (f *fixture) blockOn(substr string) (entered chan struct{}, release chan st
 	return
 }
 
+// reached waits until a command that blockOn holds has been run, and fails the test where none is
+// within ten seconds: an engine that leaves the command out would otherwise keep the test waiting
+// until the time for the whole package is over, and the failure would not name the test.
+func (f *fixture) reached(entered <-chan struct{}, substr string) {
+	f.t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		f.ex.mu.Lock()
+		cmds := strings.Join(f.ex.cmds, "\n")
+		f.ex.mu.Unlock()
+		f.t.Fatalf("no command containing %q was run within 10s:\n%s", substr, cmds)
+	}
+}
+
 // ---------------- engine ----------------
 
 func TestDeploymentSucceeds(t *testing.T) {
@@ -329,7 +350,7 @@ func TestOneDeploymentPerResourceAndSupersede(t *testing.T) {
 	f.start()
 
 	first, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-entered // the first deployment is inside docker run
+	f.reached(entered, "docker run ") // the first deployment is inside docker run
 	if !f.e.Deploying(f.db.ID) {
 		t.Fatal("Deploying should report the running deployment")
 	}
@@ -363,7 +384,7 @@ func TestCancelRunningAndQueued(t *testing.T) {
 	f.start()
 
 	running, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-entered
+	f.reached(entered, "docker run ")
 	queued, _ := f.e.Enqueue(f.db, "manual", "", "")
 
 	if !f.e.Cancel(queued) {
@@ -423,7 +444,7 @@ func TestDeleteCancelsAndRemoves(t *testing.T) {
 	entered, _ := f.blockOn("docker run ")
 	f.start()
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-entered
+	f.reached(entered, "docker run ")
 	if err := f.e.Delete(context.Background(), f.db, true, false); err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +515,7 @@ func TestShutdownInterruptsDeployment(t *testing.T) {
 	entered, _ := f.blockOn("docker run ")
 	stop := f.start()
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-entered
+	f.reached(entered, "docker run ")
 	stop()
 	if !f.e.Wait(10 * time.Second) {
 		t.Fatal("engine did not stop")
@@ -563,7 +584,7 @@ func TestBackupLifecycle(t *testing.T) {
 		t.Fatalf("backup: %+v", b)
 	}
 	handed := *b
-	<-entered
+	f.reached(entered, "pg_dump")
 	if _, err := f.e.StartBackup(f.db); !errors.Is(err, ErrBackupRunning) {
 		t.Fatalf("second backup: %v", err)
 	}
@@ -1020,6 +1041,13 @@ func (f *fixture) app(cfg docker.AppConfig, d *appDocker) *store.Resource {
 			return d.image, nil
 		case strings.HasPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}'"):
 			return d.labels, nil
+		case strings.HasPrefix(cmd, "docker inspect -f '{{.Name}}' "):
+			// a container of these tests is named like its id
+			names := ""
+			for _, id := range strings.Fields(strings.TrimPrefix(cmd, "docker inspect -f '{{.Name}}' ")) {
+				names += "/" + strings.Trim(id, "'") + "\n"
+			}
+			return names, nil
 		case strings.Contains(cmd, "{{.State.Status}}|") && d.state != "":
 			return d.state, nil
 		}
@@ -1509,7 +1537,7 @@ func TestActionRightAfterADeploymentIsNotTurnedAway(t *testing.T) {
 	looking, goOn := f.blockOn(docker.PSCommand)
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
 	f.waitVisible(d, "success")
-	<-looking // the result is recorded, the engine has not let go of the resource yet
+	f.reached(looking, docker.PSCommand) // the result is recorded, the engine has not let go of the resource yet
 
 	done := make(chan error, 1)
 	go func() {
@@ -1536,7 +1564,7 @@ func TestActionDuringADeploymentIsTurnedAway(t *testing.T) {
 	f.start()
 	entered, release := f.blockOn("docker run")
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-entered
+	f.reached(entered, "docker run")
 	began := time.Now()
 	if _, err := f.e.Action(context.Background(), f.db, "restart"); !errors.Is(err, ErrBusy) {
 		t.Fatalf("got %v, want ErrBusy", err)
@@ -1568,7 +1596,7 @@ func TestCancelDoesNotLeaveADatabaseStopped(t *testing.T) {
 	f.start()
 	stopping, goOn := f.blockOn("docker stop -t 60")
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-stopping
+	f.reached(stopping, "docker stop -t 60")
 	if !f.e.Cancel(d) {
 		t.Fatal("cancelling a running deployment should succeed")
 	}
@@ -1592,7 +1620,7 @@ func TestShutdownDoesNotLeaveADatabaseStopped(t *testing.T) {
 	stop := f.start()
 	stopping, goOn := f.blockOn("docker stop -t 60")
 	d, _ := f.e.Enqueue(f.db, "manual", "", "")
-	<-stopping
+	f.reached(stopping, "docker stop -t 60")
 	stop()
 	if f.e.Wait(150 * time.Millisecond) {
 		t.Fatal("the engine stopped while the database was down")
@@ -1797,7 +1825,7 @@ func TestActionRecordsTheStatusBeforeLettingGo(t *testing.T) {
 		_, err := f.e.Action(context.Background(), f.db, "restart")
 		done <- err
 	}()
-	<-looking
+	f.reached(looking, docker.PSCommand)
 	if !f.held(f.db) {
 		t.Error("the resource was released before its status was recorded")
 	}

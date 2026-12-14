@@ -57,6 +57,9 @@ func (f *fakeExec) Run(ctx context.Context, cmd string, out io.Writer) error {
 	if h != nil {
 		text, err = h(cmd)
 	}
+	if err == nil && text == "" && strings.HasSuffix(cmd, " && echo yes || echo no'") {
+		text = "yes\n" // a container that is asked something answers, unless a test says otherwise
+	}
 	if out != nil && text != "" {
 		io.WriteString(out, text)
 	}
@@ -826,6 +829,30 @@ func TestRepositoryTokenSurvivesEditing(t *testing.T) {
 	put("https://deploy:another-token@git.example.com/acme/shop.git").want(200)
 	if !strings.Contains(h.stored(uuid), "another-token") || strings.Contains(h.stored(uuid), "tok3n-VALUE") {
 		t.Fatalf("stored: %s", h.stored(uuid))
+	}
+}
+
+// A one-click service notes what it came with: a later version of its template must not make it one
+// whose compose file has been changed (see deploy.servesRequests). Only GET.host notes that.
+func TestOneClickServiceNotesWhatItCameWith(t *testing.T) {
+	h := newHarness(t)
+	c := h.signedIn(true)
+	tpl := templates.All[0]
+	came := docker.TemplateDigest(tpl.Compose, tpl.MainService)
+	svc := c.do("POST", "/api/environments/"+h.env+"/resources", map[string]any{"kind": "service", "template": tpl.ID,
+		"config": map[string]any{"from_template": "something else"}}).want(201).object()
+	if got := config(svc)["from_template"]; got != came {
+		t.Fatalf("made from %s: noted %v, want %s", tpl.ID, got, came)
+	}
+	uuid := svc["uuid"].(string)
+	changed := c.do("PUT", "/api/resources/"+uuid, map[string]any{"config": map[string]any{"compose": tpl.Compose + "# changed\n", "from_template": "something else"}}).want(200).object()
+	if got := config(changed)["from_template"]; got != came || config(changed)["compose"] != tpl.Compose+"# changed\n" {
+		t.Errorf("after the compose file was changed: noted %v, want %s still", got, came)
+	}
+	byHand := c.do("POST", "/api/environments/"+h.env+"/resources", map[string]any{"kind": "service",
+		"config": map[string]any{"compose": tpl.Compose, "main_service": tpl.MainService, "from_template": came}}).want(201).object()
+	if got, noted := config(byHand)["from_template"]; noted && got != "" {
+		t.Errorf("a service written by hand noted that it came from a template: %v", got)
 	}
 }
 

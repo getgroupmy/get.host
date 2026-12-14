@@ -200,12 +200,26 @@ choose **Forget host key** on the server's page.
 1. The image is built or pulled. Nothing that runs is touched before that has worked.
 2. The new container starts next to the running one. The proxy keeps sending every request to the old one.
 3. GET.host waits until the new container is up: until its Docker health check reports healthy, or, if the
-   image has none, until it has run for about ten seconds without crashing. Then the app's *health check
-   path*, if you set one, has to answer with a success status.
+   image has none, until it has run for about ten seconds without crashing. Where the running version
+   answers at its domain, the new one then has to accept connections on its port, so a version that takes
+   a minute to start listening takes over when it does. If you set a *health check path*, that has to
+   answer with a success status instead.
 4. The new container takes over, and the old one is stopped (`docker stop`, 15 seconds) and removed.
 
 If step 3 fails, the new container is removed, the deployment fails with the container's last log lines,
-and the running version was never disturbed.
+and the running version was never disturbed. A new version that listens on another port than the one in
+its settings, or on `localhost` only, fails here and says so, where it would otherwise take over and
+answer `Bad Gateway`. GET.host waits five minutes for the port, and as long for a health check path to
+answer. An app that needs longer to start says so with a `HEALTHCHECK` in its image: GET.host then waits
+for as long as that check allows itself (its start period and retries, up to an hour).
+
+Where nothing answered before (at an app's first deployment, or for an app that serves no requests at
+all, such as a worker or a bot), a closed port takes nothing away and is no failure: GET.host waits one
+minute for it and then says in the deployment log what to check. A container that Docker starts again
+in that minute (it gave up after half a minute, say) is watched for the full five minutes instead, and
+one that keeps giving up fails the deployment. The dashboard gives every app an address. One that serves
+no requests does not need it: remove its domains in the app's settings, and its deployments no longer
+wait for a port.
 
 What to know:
 
@@ -216,6 +230,11 @@ What to know:
 - A request that reaches the old container in the instant it closes can be lost, because the proxy does not
   send a request twice. In load tests with 400 requests per second, between none and two requests per deploy
   were answered with a 502 for that reason.
+- A request can also wait two seconds for its answer, if it arrives in the few hundredths of a second in
+  which Docker takes the old container off the network: Docker still gives out the address of a container
+  that is gone by then, and the proxy tries that one for two seconds before it turns to the new container.
+  Under load this shows only for apps that close the connection after every answer; with the others the
+  proxy uses a connection it already has.
 - **All this is about requests that come through the proxy.** A container that calls the app by its
   internal name `gh-<uuid>` reaches both versions while they run side by side, the new one from the moment
   it starts. For an app that is called that way and must not answer before it is ready, choose *Always stop
@@ -229,16 +248,31 @@ What to know:
   taken over stays, and the deployment counts as finished.
 
 Compose projects and services are updated by `docker compose up`, which replaces changed containers in
-place: expect a short interruption for those.
+place: expect a short interruption for those, and know that a deployment that fails after that does not
+bring the replaced containers back. Such a deployment has worked once every container has run for about
+ten seconds without restarting. If the project has a domain, the service you named for it is then asked
+for its port by the rule for apps: where the running version answered at the domain before the deployment
+(whichever service that was), GET.host waits five minutes for the service and fails the deployment if it
+does not answer; otherwise it waits one minute and says in the log what to check (a service that you named
+only to give it the variables, such as a worker, need not listen at all). The main service of a one-click
+service is made to answer, and has to from its first deployment on, as long as its compose file and main
+service are the ones it came with. A service that exits because another one is not ready yet (an
+application that starts before its database, for one) is started again by Docker if it has a restart
+policy, and is given two minutes for that; only one that still restarts after them fails the deployment.
+Without a restart policy it stays down while the project comes up, and the deployment fails with its exit
+code; the service named for the domain is given one as soon as the project is up (see below), so it is
+also started again while its port is asked. A health check on the database and `depends_on` with
+`condition: service_healthy` spare you both, and the one-click services have them.
 
 **After a restart of the machine**, or of Docker, everything that was running starts again by itself:
 applications, databases, the proxy and compose services have a restart policy for that (`unless-stopped`).
 Compose would leave a service down whose file names none, so such a service is given the same policy once
-its project is up. What a compose file does say is kept, `restart: "no"` included. A service that has ended
-by then, or that another one waits for with `service_completed_successfully`, is a job and is left as it
-is. Write `restart: "no"` for a job that takes longer: one that still runs when the project is up would
-be started again each time it ends. The log of the deployment names the services that were given the
-policy.
+its project is up: the service named for the domain right away, as it serves the requests, and the others
+once its port has been asked (in a project without a domain, right away as well), or when the deployment
+is cancelled. What a compose file does say is kept, `restart: "no"` included. A service that has ended by
+then, or that another one waits for with `service_completed_successfully`, is a job and is left as it is.
+Write `restart: "no"` for a job that takes longer: one that still runs at that point would be started
+again each time it ends. The log of the deployment names the services that were given the policy.
 
 ## Concepts
 

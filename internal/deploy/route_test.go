@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,12 +236,25 @@ type composeWorld struct {
 	before   string // restart counts of the project's containers before the deployment: "container|count" lines
 	unlisted bool   // … which Docker cannot tell
 	states   string // the containers after it: "container|service|/name|status|health|restarts|exit code" lines
+	// … or what each look at them shows, the first being look 1 (it may take its time to answer)
+	statesAt func(look int) string
+	looks    atomic.Int32
+	shown    atomic.Value // what the last look showed (a string)
+	// what docker ps lists of the project: "service|one-off|state|name" lines ("": the containers of
+	// the last look at the states, none of them one-off)
+	listed   string
 	health   string // their health check configurations (JSON), one per line
 	noCreate bool   // compose fails to create the containers
 
 	// what Docker says when the containers of the main service are asked for their labels, given the
 	// labels of the one container these tests have (nil: that container's labels, one line)
 	labelsAnswer func(labels string) (string, error)
+
+	// the running containers of the application on the proxy's network before the deployment (those of
+	// the service that had the address), by id (each is named like its id), and the port to which their
+	// routes send the requests
+	inPlace     string
+	inPlacePort int
 }
 
 // web1 is what composeContainer prints for the container of the service "web" in these tests, web2
@@ -324,6 +340,27 @@ func (w *composeWorld) answer(cmd string) (out string, known bool, err error) {
 		return "", true, errors.New("exit status 1: No such image")
 	case strings.HasPrefix(cmd, "docker compose ") && strings.HasSuffix(cmd, " create --remove-orphans") && w.noCreate:
 		return "", true, errors.New("exit status 1: pull access denied")
+	case strings.HasPrefix(cmd, "docker ps -a --filter label="+docker.ComposeProjectLabel+"=") && strings.HasSuffix(cmd, "|{{.State}}|{{.Names}}'"):
+		return w.listing(), true, nil
+	case strings.HasPrefix(cmd, "docker ps -q --filter label="+docker.LabelResource+"=") && strings.HasSuffix(cmd, " --filter network="+docker.IngressNetwork) &&
+		len(strings.Fields(cmd)) == 7: // whatever of the application is on that network: no other filter
+		return w.inPlace, true, nil
+	case strings.HasPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}' '") && w.inPlace != "":
+		id := strings.Trim(strings.TrimPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}' "), "'")
+		if !slices.Contains(strings.Fields(w.inPlace), id) {
+			return "", true, errors.New("exit status 1: error: no such object: " + id)
+		}
+		return fmt.Sprintf(`{"traefik.http.services.gh-x.loadbalancer.server.port":"%d"}`, w.inPlacePort), true, nil
+	case strings.HasPrefix(cmd, "docker inspect -f '{{.Name}}' "):
+		names := "" // a container of these tests is named like its id
+		for _, id := range strings.Fields(strings.TrimPrefix(cmd, "docker inspect -f '{{.Name}}' ")) {
+			names += "/" + strings.Trim(id, "'") + "\n"
+		}
+		return names, true, nil
+	case strings.HasPrefix(cmd, "for s in ") && strings.Contains(cmd, "docker update --restart unless-stopped"):
+		// every service that is named runs: each is given the policy, and printed (see StartWithDocker)
+		services, _, _ := strings.Cut(strings.TrimPrefix(cmd, "for s in "), "; do ")
+		return strings.Join(strings.Fields(strings.ReplaceAll(services, "'", "")), "\n") + "\n", true, nil
 	}
 	rest, ok := strings.CutPrefix(cmd, "ids=$(docker ps -aq --filter label="+docker.ComposeProjectLabel+"=")
 	if !ok {
@@ -342,12 +379,34 @@ func (w *composeWorld) answer(cmd string) (out string, known bool, err error) {
 	case "'{{json .Config.Healthcheck}}' $ids":
 		return w.health, true, nil
 	case composeStates + " $ids":
-		if w.states != "" {
-			return w.states, true, nil
+		states := w.states
+		if w.statesAt != nil {
+			states = w.statesAt(int(w.looks.Add(1)))
+		} else {
+			w.looks.Add(1)
 		}
-		return web1 + "|web|/gh-x-web-1|running|healthy|0|0\n", true, nil
+		if states == "" {
+			states = web1 + "|web|/gh-x-web-1|running|healthy|0|0\n"
+		}
+		w.shown.Store(states)
+		return states, true, nil
 	}
 	return "", true, errors.New("the Docker of this test has no answer to: " + cmd)
+}
+
+// listing is what docker ps says about the containers of the project.
+func (w *composeWorld) listing() string {
+	if w.listed != "" {
+		return w.listed
+	}
+	states, _ := w.shown.Load().(string)
+	out := ""
+	for _, line := range strings.Split(states, "\n") {
+		if p := strings.Split(strings.TrimSpace(line), "|"); len(p) == 7 {
+			out += p[1] + "|False|" + p[3] + "|" + strings.TrimPrefix(p[2], "/") + "\n"
+		}
+	}
+	return out
 }
 
 // containerLabels is what Docker says about the container of the service that cmd asks for: the

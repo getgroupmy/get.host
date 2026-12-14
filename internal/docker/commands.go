@@ -183,8 +183,7 @@ func StartProxy(o ProxyOptions) string {
 		"-v gethost-proxy-acme:/acme",
 		"-v " + q(o.DynamicDir+":/dynamic:ro"),
 		"--label " + q(LabelManaged+"=proxy"),
-		// a private entrypoint for health checks, so /ping on the public ports still reaches the apps
-		"--health-cmd " + q("wget -q -O /dev/null http://127.0.0.1:8082/ping || exit 1"),
+		"--health-cmd " + q(fmt.Sprintf("wget -q -O /dev/null http://127.0.0.1:%d/ping || exit 1", ProxyPingPort)),
 		"--health-interval 10s --health-timeout 3s --health-retries 3",
 	}
 	if o.LogRotation {
@@ -210,7 +209,7 @@ func StartProxy(o ProxyOptions) string {
 		// seconds is gone (replaced by a deployment), and the retry middleware moves on to the next.
 		// The default of 30 seconds would leave such a request hanging.
 		"--serverstransport.forwardingtimeouts.dialtimeout=3s",
-		"--entrypoints.ping.address=:8082",
+		fmt.Sprintf("--entrypoints.ping.address=:%d", ProxyPingPort),
 		"--ping=true",
 		"--ping.entrypoint=ping",
 		"--certificatesresolvers.letsencrypt.acme.httpchallenge=true",

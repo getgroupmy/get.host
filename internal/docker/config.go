@@ -3,6 +3,8 @@
 package docker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -22,8 +24,12 @@ const (
 	IngressNetwork = "gethost-ingress"
 	ProxyContainer = "gethost-proxy"
 	// ProxyImage names a minor release line: starting the proxy pulls its newest patch release.
-	ProxyImage  = "traefik:v3.8"
-	HelperImage = "busybox:1.36" // only used for HTTP health checks when the proxy is not running
+	ProxyImage = "traefik:v3.8"
+	// ProxyPingPort is where the proxy answers its own health check, inside its container only: /ping on
+	// the public ports still reaches the applications.
+	ProxyPingPort = 8082
+	// HelperImage asks an application for its health check path or its port when the proxy is not running.
+	HelperImage = "busybox:1.36"
 
 	LabelManaged  = "host.get.managed"
 	LabelResource = "host.get.resource"
@@ -330,11 +336,20 @@ func (c *DatabaseConfig) Validate() error {
 
 // ServiceConfig describes a one-click service rendered from a template (a compose project).
 type ServiceConfig struct {
-	Template    string   `json:"template"`
-	Compose     string   `json:"compose"`
-	MainService string   `json:"main_service"`
-	Port        int      `json:"port"`
-	Domains     []string `json:"domains"`
+	Template string `json:"template"`
+	// what the service came with when it was made from its template (see TemplateDigest): a later
+	// version of GET.host may bring another version of the template
+	FromTemplate string   `json:"from_template,omitempty"`
+	Compose      string   `json:"compose"`
+	MainService  string   `json:"main_service"`
+	Port         int      `json:"port"`
+	Domains      []string `json:"domains"`
+}
+
+// TemplateDigest stands for a compose file and the name of its main service (see FromTemplate).
+func TemplateDigest(compose, mainService string) string {
+	sum := sha256.Sum256([]byte(mainService + "\x00" + compose))
+	return hex.EncodeToString(sum[:])
 }
 
 func (c *ServiceConfig) Validate() error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -784,6 +785,182 @@ func TestComposeCountsOnlyRestartsSinceTheDeployment(t *testing.T) {
 	f.waitStatus(d, "failed")
 }
 
+// An application that gives up because its database is still setting itself up is started again by
+// Docker until the database answers. Next to other containers, such restarts are no crash while the
+// others have their time. Found with Ghost and MySQL on a real server: Ghost had restarted three
+// times within five seconds, the deployment was called failed, and Ghost ran ten seconds later.
+func TestComposeServiceMayRestartWhileAnotherStarts(t *testing.T) {
+	const db1 = "2026-03-01T08:00:00.4Z/gh-x-db-1"
+	both := func(webStatus string, webRestarts int) string {
+		return fmt.Sprintf("%s|web|/gh-x-web-1|%s|none|%d|0\n%s|db|/gh-x-db-1|running|none|0|0\n", web1, webStatus, webRestarts, db1)
+	}
+	deploy := func(grace time.Duration, statesAt func(look int) string) (*fixture, *store.Deployment, *composeWorld) {
+		t.Helper()
+		was := crashGrace
+		crashGrace = grace
+		t.Cleanup(func() { crashGrace = was })
+		f := newFixture(t)
+		w := &composeWorld{model: twoServices, image: "null", statesAt: statesAt}
+		r := f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080}, w)
+		f.start()
+		d, err := f.e.Enqueue(r, "manual", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, d, w
+	}
+	const told, crashed = "Service web has restarted ", "service web: the container keeps crashing (restarted "
+
+	// six restarts while the database starts, then it stays up: a success, and the log said what it saw
+	f, d, _ := deploy(time.Hour, func(look int) string {
+		if look <= 6 {
+			return both([]string{"running", "restarting"}[look%2], look)
+		}
+		return both("running", 6)
+	})
+	f.waitStatus(d, "success")
+	logs := f.logs(d)
+	if strings.Count(logs, told) != 1 || !strings.Contains(logs, told+"3 times so far. It may be waiting for another service") ||
+		!strings.Contains(logs, "only if it is still restarting 1h0m0s after the start") || strings.Contains(logs, crashed) {
+		t.Errorf("the log says once that the service restarts, and how long that may go on:\n%s", logs)
+	}
+	if !f.ex.ran("docker logs --tail 15 'gh-x-web-1' 2>&1") {
+		t.Errorf("the log shows what the restarting service printed\n%s", strings.Join(f.ex.cmds, "\n"))
+	}
+
+	// it never stops restarting: a failure once the others had their time, after the log said so
+	const grace = 300 * time.Millisecond
+	f, d, _ = deploy(grace, func(look int) string {
+		if look == 4 {
+			time.Sleep(grace) // their time is over when this look returns
+		}
+		return both("running", look)
+	})
+	f.waitStatus(d, "failed")
+	logs = f.logs(d)
+	if at, failed := strings.Index(logs, told+"3 times"), strings.Index(logs, crashed); at < 0 || failed < at {
+		t.Errorf("the log says that the service restarts (%d) before it gives up on it (%d):\n%s", at, failed, logs)
+	}
+
+	// A restart that the first look after that time shows may have happened before its end: the
+	// look takes its time here, and returns when the time is over. No crash, and the service stays up.
+	f, d, _ = deploy(grace, func(look int) string {
+		if look == 1 {
+			return both("running", 3)
+		}
+		if look == 2 {
+			time.Sleep(grace + 100*time.Millisecond)
+		}
+		return both("running", 4)
+	})
+	f.waitStatus(d, "success")
+	if logs := f.logs(d); strings.Contains(logs, crashed) {
+		t.Errorf("a restart from before the end of the time given counts as a crash:\n%s", logs)
+	}
+
+	// … the one after it happened later for certain: the look before the one that shows it was
+	// taken after that time.
+	f, d, w := deploy(grace, func(look int) string {
+		if look == 2 {
+			time.Sleep(grace + 100*time.Millisecond)
+		}
+		if look < 4 {
+			return both("running", 3)
+		}
+		return both("running", 4)
+	})
+	f.waitStatus(d, "failed")
+	f.hasLog(d, crashed+"4 times)")
+	if n := w.looks.Load(); n != 4 {
+		t.Errorf("given up at look %d, want 4", n)
+	}
+
+	// the only container of a project waits for no other: three restarts are a crash at first sight
+	f, d, w = deploy(time.Hour, func(look int) string { return web1 + "|web|/gh-x-web-1|running|none|3|0\n" })
+	f.waitStatus(d, "failed")
+	f.hasLog(d, crashed+"3 times)")
+	if n := w.looks.Load(); n != 1 || strings.Contains(f.logs(d), told) {
+		t.Errorf("given up at look %d, want 1:\n%s", n, f.logs(d))
+	}
+	// a job that has ended is a container of the project too: what it prepared may be what was missing
+	f, d, _ = deploy(time.Hour, func(look int) string {
+		job := "2026-03-01T08:00:00.3Z/gh-x-migrate-1|migrate|/gh-x-migrate-1|exited|none|0|0\n"
+		if look <= 3 {
+			return job + web1 + fmt.Sprintf("|web|/gh-x-web-1|running|none|%d|0\n", look)
+		}
+		return job + web1 + "|web|/gh-x-web-1|running|none|3|0\n"
+	})
+	f.waitStatus(d, "success")
+}
+
+// Docker counts the restarts of a container from zero again when somebody starts it, and compose does
+// that with a container that was stopped. What Docker says from then on has nothing of the count from
+// before the deployment in it — also not once it has grown past that count. Taken off again there, the
+// restarts of a container that crashes would drop back to none, and it would be waited for until the
+// time for the whole project is over.
+func TestARestartCountThatBeganAnewIsCountedInFull(t *testing.T) {
+	const db1 = "2026-03-01T08:00:00.4Z/gh-x-db-1"
+	const grace = 300 * time.Millisecond
+	was := crashGrace
+	crashGrace = grace
+	t.Cleanup(func() { crashGrace = was })
+	f := newFixture(t)
+	// Nine restarts before this deployment. Started anew, the service restarts ten times while the
+	// others have their time and three times after it, and stays down.
+	w := &composeWorld{model: twoServices, image: "null", before: web1 + "|9\n" + db1 + "|0\n", statesAt: func(look int) string {
+		if look == 12 {
+			time.Sleep(grace)
+		}
+		return fmt.Sprintf("%s|web|/gh-x-web-1|restarting|none|%d|1\n%s|db|/gh-x-db-1|running|none|0|0\n", web1, min(look-1, 13), db1)
+	}}
+	r := f.composeService(docker.ServiceConfig{Compose: "services: {}", MainService: "web", Port: 8080}, w)
+	quick(t, 3*time.Second)
+	f.start()
+	d, err := f.e.Enqueue(r, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "failed")
+	if logs := f.logs(d); !strings.Contains(logs, "service web: the container keeps crashing (restarted ") || strings.Contains(logs, "did not come up within") {
+		t.Errorf("a service that never stops restarting was waited for until the time was over:\n%s", logs)
+	}
+}
+
+// The rule itself, with the clock in hand.
+func TestRestartsAreACrashOnlyAfterTheOthersHadTheirTime(t *testing.T) {
+	start := time.Now()
+	graceEnd := start.Add(2 * time.Minute)
+	at := func(d time.Duration) time.Time { return start.Add(d) }
+
+	alone := &restartWatch{}
+	if alone.crashing(2, start, true, graceEnd) || !alone.crashing(3, at(time.Second), true, graceEnd) {
+		t.Error("alone: three restarts are a crash, two are not")
+	}
+
+	w := &restartWatch{}
+	for n, look := range []time.Duration{0, 2 * time.Second, 30 * time.Second, 119 * time.Second} {
+		if w.crashing(3+n, at(look), false, graceEnd) {
+			t.Errorf("next to others, restart %d seen after a look at %v is a crash", 3+n, look)
+		}
+	}
+	// no new restart: time alone makes no crash of the old ones
+	if w.crashing(6, at(10*time.Minute), false, graceEnd) {
+		t.Error("restarts from the first two minutes are a crash ten minutes later")
+	}
+	// one more, after a look that was taken when the time was over
+	if !w.crashing(7, at(2*time.Minute+time.Second), false, graceEnd) {
+		t.Error("a restart after the others had their time is no crash")
+	}
+	// fewer than three never are
+	few := &restartWatch{}
+	if few.crashing(2, at(5*time.Minute), false, graceEnd) {
+		t.Error("two restarts are a crash")
+	}
+	if !few.crashing(3, at(6*time.Minute), false, graceEnd) {
+		t.Error("the third restart, long after the others had their time, is no crash")
+	}
+}
+
 // A service for which the compose file names no restart policy would stay down after a restart of
 // Docker or of the machine. Once the project is up, what still runs of such services is given the
 // policy of every other container — never a service the file says anything about, or a job.
@@ -853,6 +1030,9 @@ func (f *fixture) composeGitApp(cfg docker.AppConfig, w *composeWorld, previous 
 			return previous.old, true, nil
 		case cmd == "docker ps -q "+ofApp:
 			return previous.running, true, nil
+		case cmd == "docker ps -q --filter label="+docker.LabelResource+"="+r.UUID+" --filter network="+docker.IngressNetwork:
+			// what of the application is on the proxy's network: the previous container, if it is
+			return strings.TrimSpace(previous.live + " " + w.inPlace), true, nil
 		case strings.HasPrefix(cmd, "docker inspect -f '{{json .Config.Labels}}'"):
 			return previous.labels, true, nil
 		}
