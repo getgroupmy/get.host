@@ -407,6 +407,31 @@ func TestTemplateSecrets(t *testing.T) {
 		if tp.MainService == "" || tp.Port == 0 {
 			t.Errorf("%s: missing main service or port", tp.ID)
 		}
+		// the service the proxy is pointed at is one of the file's services
+		if !strings.Contains(tp.Compose, "\n  "+tp.MainService+":\n") {
+			t.Errorf("%s: the compose file has no service %q", tp.ID, tp.MainService)
+		}
+		// every service comes back after a restart of the machine by its own word, not by GET.host's
+		if images, policies := strings.Count(tp.Compose, "\n    image: "), strings.Count(tp.Compose, "\n    restart: unless-stopped\n"); images == 0 || images != policies {
+			t.Errorf("%s: %d images and %d restart policies", tp.ID, images, policies)
+		}
+		// An application starts once its database answers: one that starts first gives up and is
+		// started again, which looks like a crash. Each database says when it answers, asked over
+		// the network (its socket answers already while the image still sets the database up).
+		databases := 0
+		for _, image := range []string{"postgres:", "mariadb:", "mysql:"} {
+			databases += strings.Count(tp.Compose, "\n    image: "+image)
+		}
+		checks := strings.Count(tp.Compose, "\n    healthcheck:\n      test: [\"CMD\", ")
+		if overNetwork := strings.Count(tp.Compose, `"-h", "127.0.0.1"`); databases != checks || checks != overNetwork {
+			t.Errorf("%s: %d databases, %d health checks, %d of them over the network", tp.ID, databases, checks, overNetwork)
+		}
+		if waits, healthy := strings.Count(tp.Compose, "\n    depends_on:\n"), strings.Count(tp.Compose, ":\n        condition: service_healthy\n"); waits != databases || waits != healthy {
+			t.Errorf("%s: %d databases, %d services that wait for one, %d of them until it is healthy", tp.ID, databases, waits, healthy)
+		}
+	}
+	if _, gone := templates.Get("minio"); gone {
+		t.Error("the MinIO service is offered again: its images are no longer published")
 	}
 }
 

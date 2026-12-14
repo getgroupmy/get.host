@@ -35,8 +35,8 @@ Linux box.
   with internal and public connection URLs, hourly/daily/weekly backups, retention, download and one-click
   restore.
 - **One-click services**: Open WebUI (talks to Ollama on the Mac), n8n, Uptime Kuma, Gitea, Ghost,
-  WordPress, Umami, Grafana, MinIO, NocoDB, Vaultwarden. All use multi-arch images and generate their own
-  secrets. Or paste your own compose file.
+  WordPress, Umami, Grafana, RustFS (S3 storage), NocoDB, Vaultwarden. All use multi-arch images and
+  generate their own secrets. Or paste your own compose file.
 - **Domains & HTTPS**: Traefik reverse proxy with Let's Encrypt, path routing, and generated addresses that
   work without any DNS setup.
 - **Environment variables**: per resource, multi-line values, secret masking in logs and `.env` paste.

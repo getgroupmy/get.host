@@ -9,6 +9,13 @@
 //	${GH_SECRET_<NAME>}   random 64-char hex secret
 //
 // All images are multi-arch so they run natively on Apple silicon (arm64) and x86 servers.
+//
+// A tag names a line that its project still publishes. Tags and whole repositories go quiet (Gitea
+// 1.22, Ghost 5, grafana-oss) or disappear (MinIO): the tags are worth a look at each release.
+//
+// A database has a health check, over the network as its application reaches it (the socket answers
+// already while the image still sets the database up), and the application waits for it: one that
+// starts first gives up, and is started again until the database is there.
 package templates
 
 import (
@@ -81,8 +88,11 @@ var All = []Template{
 		Description: "Self-hosted uptime monitoring with status pages and alerts.",
 		Compose: `services:
   uptime-kuma:
-    image: louislam/uptime-kuma:1
+    image: louislam/uptime-kuma:2
     restart: unless-stopped
+    environment:
+      # version 2 asks for its database on the first visit unless told: SQLite, in the volume
+      - UPTIME_KUMA_DB_TYPE=sqlite
     volumes:
       - kuma-data:/app/data
 volumes:
@@ -101,6 +111,8 @@ volumes:
       - WEBHOOK_URL=${GH_URL}/
       - N8N_ENCRYPTION_KEY=${GH_SECRET_N8N}
       - N8N_SECURE_COOKIE=false
+      # as for Ghost below: "::" is its default, and no address at all on a machine without IPv6
+      - N8N_LISTEN_ADDRESS=0.0.0.0
       - DB_TYPE=postgresdb
       - DB_POSTGRESDB_HOST=postgres
       - DB_POSTGRESDB_DATABASE=n8n
@@ -109,7 +121,8 @@ volumes:
     volumes:
       - n8n-data:/home/node/.n8n
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -117,6 +130,11 @@ volumes:
       - POSTGRES_DB=n8n
       - POSTGRES_USER=${GH_USER_POSTGRES}
       - POSTGRES_PASSWORD=${GH_PASSWORD_POSTGRES}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "${GH_USER_POSTGRES}", "-d", "n8n"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - pg-data:/var/lib/postgresql/data
 volumes:
@@ -147,7 +165,7 @@ volumes:
 		Description: "Lightweight self-hosted Git service.",
 		Compose: `services:
   gitea:
-    image: gitea/gitea:1.22
+    image: gitea/gitea:latest
     restart: unless-stopped
     environment:
       - USER_UID=1000
@@ -161,7 +179,8 @@ volumes:
     volumes:
       - gitea-data:/data
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -169,6 +188,11 @@ volumes:
       - POSTGRES_DB=gitea
       - POSTGRES_USER=${GH_USER_POSTGRES}
       - POSTGRES_PASSWORD=${GH_PASSWORD_POSTGRES}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "${GH_USER_POSTGRES}", "-d", "gitea"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - pg-data:/var/lib/postgresql/data
 volumes:
@@ -194,20 +218,21 @@ volumes:
 `,
 	},
 	{
-		ID: "minio", Name: "MinIO", Category: "Storage", MainService: "minio", Port: 9001,
-		Description: "S3-compatible object storage. The domain serves the console; API on port 9000 inside the network.",
+		// In place of MinIO, whose images were taken off Docker Hub in 2026. Port 9001 answers as
+		// the S3 endpoint and serves the console; port 9000 is the S3 endpoint alone.
+		ID: "rustfs", Name: "RustFS", Category: "Storage", MainService: "rustfs", Port: 9001,
+		Description: "S3-compatible object storage. Its address is the S3 endpoint (path-style), with the console at /rustfs/console/. The two generated variables are the access key and the secret key.",
 		Compose: `services:
-  minio:
-    image: minio/minio:latest
+  rustfs:
+    image: rustfs/rustfs:latest
     restart: unless-stopped
-    command: server /data --console-address ":9001"
     environment:
-      - MINIO_ROOT_USER=${GH_USER_MINIO}
-      - MINIO_ROOT_PASSWORD=${GH_PASSWORD_MINIO}
+      - RUSTFS_ACCESS_KEY=${GH_USER_RUSTFS}
+      - RUSTFS_SECRET_KEY=${GH_PASSWORD_RUSTFS}
     volumes:
-      - minio-data:/data
+      - rustfs-data:/data
 volumes:
-  minio-data:
+  rustfs-data:
 `,
 	},
 	{
@@ -215,7 +240,7 @@ volumes:
 		Description: "WordPress with a MariaDB database.",
 		Compose: `services:
   wordpress:
-    image: wordpress:6
+    image: wordpress:latest
     restart: unless-stopped
     environment:
       - WORDPRESS_DB_HOST=mariadb
@@ -225,7 +250,8 @@ volumes:
     volumes:
       - wp-data:/var/www/html
     depends_on:
-      - mariadb
+      mariadb:
+        condition: service_healthy
   mariadb:
     image: mariadb:11
     restart: unless-stopped
@@ -234,6 +260,11 @@ volumes:
       - MARIADB_USER=${GH_USER_DB}
       - MARIADB_PASSWORD=${GH_PASSWORD_DB}
       - MARIADB_ROOT_PASSWORD=${GH_PASSWORD_ROOT}
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - db-data:/var/lib/mysql
 volumes:
@@ -246,10 +277,13 @@ volumes:
 		Description: "Publishing platform for blogs and newsletters, with MySQL.",
 		Compose: `services:
   ghost:
-    image: ghost:5-alpine
+    image: ghost:6-alpine
     restart: unless-stopped
     environment:
       - url=${GH_URL}
+      # The image listens on "::", which fails to start on a machine without IPv6. The proxy and the
+      # health check reach it over IPv4.
+      - server__host=0.0.0.0
       - database__client=mysql
       - database__connection__host=mysql
       - database__connection__user=root
@@ -258,13 +292,19 @@ volumes:
     volumes:
       - ghost-content:/var/lib/ghost/content
     depends_on:
-      - mysql
+      mysql:
+        condition: service_healthy
   mysql:
     image: mysql:8.4
     restart: unless-stopped
     environment:
       - MYSQL_ROOT_PASSWORD=${GH_PASSWORD_ROOT}
       - MYSQL_DATABASE=ghost
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - mysql-data:/var/lib/mysql
 volumes:
@@ -283,7 +323,8 @@ volumes:
       - DATABASE_URL=postgresql://${GH_USER_POSTGRES}:${GH_PASSWORD_POSTGRES}@postgres:5432/umami
       - APP_SECRET=${GH_SECRET_UMAMI}
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -291,6 +332,11 @@ volumes:
       - POSTGRES_DB=umami
       - POSTGRES_USER=${GH_USER_POSTGRES}
       - POSTGRES_PASSWORD=${GH_PASSWORD_POSTGRES}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "${GH_USER_POSTGRES}", "-d", "umami"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - pg-data:/var/lib/postgresql/data
 volumes:
@@ -302,7 +348,7 @@ volumes:
 		Description: "Dashboards and observability.",
 		Compose: `services:
   grafana:
-    image: grafana/grafana-oss:latest
+    image: grafana/grafana:latest
     restart: unless-stopped
     environment:
       - GF_SERVER_ROOT_URL=${GH_URL}
@@ -328,7 +374,8 @@ volumes:
     volumes:
       - nc-data:/usr/app/data
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -336,6 +383,11 @@ volumes:
       - POSTGRES_DB=nocodb
       - POSTGRES_USER=${GH_USER_POSTGRES}
       - POSTGRES_PASSWORD=${GH_PASSWORD_POSTGRES}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "${GH_USER_POSTGRES}", "-d", "nocodb"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
     volumes:
       - pg-data:/var/lib/postgresql/data
 volumes:
