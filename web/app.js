@@ -8,6 +8,8 @@ let ME = null;
 let STATE = { needs_setup: false, version: '', instance_name: '' };
 let NAV = 0; // every navigation gets a number; work started by an earlier one must not touch the page
 let pollers = [];
+let UPDATE_AVAILABLE = false; // shown as a dot next to Changelog
+let updatesAsked = false;
 
 const ACTIVE = ['queued', 'running']; // deployment states that are still going on
 const UP = ['running', 'degraded', 'restarting', 'unhealthy']; // resource states with containers running
@@ -282,13 +284,15 @@ const ICONS = {
   proj: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   server: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
   key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/></svg>',
+  log: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>',
   gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
 };
 
 // ---------------------------------------------------------------- layout & navigation
 
 function layout(active, ...content) {
-  const link = (href, icon, label, key) => h('a', { href, class: active === key ? 'active' : '' }, h('span', { html: ICONS[icon] }), label);
+  const link = (href, icon, label, key, dot) => h('a', { href, class: active === key ? 'active' : '' }, h('span', { html: ICONS[icon] }), label,
+    dot ? h('span', { class: 'nav-dot', id: 'update-dot', hidden: !UPDATE_AVAILABLE, title: 'An update is available' }) : null);
   const main = h('main', { class: 'main' }, content);
   const signOut = guard(async () => { await api('POST', '/api/auth/logout'); rememberKey(''); ME = null; if (location.hash === '#/login') route(); else location.hash = '#/login'; });
   put($app, h('div', { class: 'shell' },
@@ -299,6 +303,7 @@ function layout(active, ...content) {
         link('#/projects', 'proj', 'Projects', 'projects'),
         link('#/servers', 'server', 'Servers', 'servers'),
         link('#/keys', 'key', 'Keys', 'keys'),
+        link('#/changelog', 'log', 'Changelog', 'changelog', true),
         link('#/settings', 'gear', 'Settings', 'settings')),
       h('div', { class: 'spacer' }),
       h('div', { class: 'me' }, h('span', { title: ME ? ME.email : '' }, ME ? ME.email : ''),
@@ -1385,6 +1390,7 @@ async function settingsPage(nav) {
     notify_deployment_failed: chk('notify_deployment_failed'), notify_deployment_success: chk('notify_deployment_success'),
     notify_backup_failed: chk('notify_backup_failed'), notify_backup_success: chk('notify_backup_success'),
     notify_resource_down: chk('notify_resource_down'), notify_server_unreachable: chk('notify_server_unreachable'),
+    notify_update: chk('notify_update'),
   };
   const save = h('button', { class: 'primary' }, 'Save settings');
   save.addEventListener('click', busy(save, async () => {
@@ -1415,7 +1421,8 @@ async function settingsPage(nav) {
         h('label', { class: 'check' }, f.notify_backup_failed, 'Backup failed'),
         h('label', { class: 'check' }, f.notify_backup_success, 'Backup finished'),
         h('label', { class: 'check' }, f.notify_resource_down, 'Resource stopped'),
-        h('label', { class: 'check' }, f.notify_server_unreachable, 'Server unreachable / back')),
+        h('label', { class: 'check' }, f.notify_server_unreachable, 'Server unreachable / back'),
+        h('label', { class: 'check' }, f.notify_update, 'GET.host update')),
       admin ? h('div', { class: 'row' }, save, h('button', { onclick: busy(null, async () => {
         await api('POST', '/api/settings/test-notification', { url: f.notify_webhook_url.value.trim() });
         toast('Test sent');
@@ -1471,6 +1478,154 @@ async function settingsPage(nav) {
     h('tr', null, h('td', { class: 'small' }, a.user_email), h('td', null, a.action), h('td', { class: 'muted' }, a.target), h('td', { class: 'muted small right' }, ago(a.created_at)))))) : 'Nothing yet.');
 }
 
+// ---------------------------------------------------------------- changelog & updates
+
+function showUpdateDot(u) {
+  UPDATE_AVAILABLE = !!(u && u.available);
+  const dot = document.getElementById('update-dot');
+  if (dot) dot.hidden = !UPDATE_AVAILABLE;
+}
+
+// releaseOf turns a version as GET.host reports it ("v0.2.0", "v0.2.0-3-gabc1234") into the
+// changelog's form ("0.2.0"); a build that is no release gives ''.
+function releaseOf(v) {
+  const m = /^v?(\d+\.\d+\.\d+)/.exec(v || '');
+  return m ? m[1] : '';
+}
+
+// markdown draws the little Markdown the changelog uses — ### headings, - lists, **bold**,
+// `code` and links — as elements and text nodes, never as HTML.
+function markdown(text) {
+  const out = h('div', { class: 'md' });
+  let list = null;
+  let para = null;
+  const inline = (s) => {
+    const parts = [];
+    const re = /(\*\*([^*]+)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s)<>]+)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(s))) {
+      if (m.index > last) parts.push(s.slice(last, m.index));
+      if (m[2]) parts.push(h('strong', null, m[2]));
+      else if (m[3]) parts.push(h('code', null, m[3]));
+      else if (m[4]) parts.push(h('a', { href: m[5], target: '_blank', rel: 'noopener noreferrer' }, m[4]));
+      else parts.push(h('a', { href: m[0], target: '_blank', rel: 'noopener noreferrer' }, m[0]));
+      last = re.lastIndex;
+    }
+    if (last < s.length) parts.push(s.slice(last));
+    return parts;
+  };
+  for (const raw of (text || '').split('\n')) {
+    const line = raw.trimEnd();
+    const item = /^\s*[-*] (.*)$/.exec(line);
+    const head = /^#{3,6} (.*)$/.exec(line);
+    if (item) {
+      para = null;
+      if (!list) { list = h('ul'); attach(out, list); }
+      attach(list, h('li', null, inline(item[1])));
+    } else if (list && /^\s{2,}\S/.test(line)) {
+      attach(list.lastChild, ' ', inline(line.trim())); // a list item that goes on in the next line
+    } else if (head) {
+      list = null; para = null;
+      attach(out, h('h3', null, inline(head[1])));
+    } else if (!line.trim()) {
+      list = null; para = null;
+    } else {
+      list = null;
+      if (para) attach(para, ' ', inline(line.trim()));
+      else { para = h('p', null, inline(line.trim())); attach(out, para); }
+    }
+  }
+  return out;
+}
+
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+
+async function changelogPage(nav) {
+  const admin = ME.is_admin;
+  const [u, entries] = await Promise.all([api('GET', '/api/updates'), api('GET', '/api/changelog')]);
+  showUpdateDot(u);
+  const main = nav.layout('changelog', pageHead('Changelog', 'What changed in each version of GET.host, and how it updates itself.'));
+  const box = h('div', { class: 'card' });
+  const draw = (u) => {
+    showUpdateDot(u);
+    const latest = u.latest;
+    const status = [];
+    if (u.installing) status.push(h('span', { class: 'badge s-deploying' }, 'Installing…'));
+    else if (u.available && latest) status.push(h('span', { class: 'badge s-success' }, 'GET.host ' + latest.version + ' is available'));
+    else if (latest) status.push(h('span', { class: 'badge plain' }, 'Up to date'));
+    const checked = u.checked_at ? 'Last asked GitHub ' + ago(u.checked_at) + '.' : 'GitHub has not been asked yet.';
+
+    const check = h('button', null, 'Check now');
+    check.addEventListener('click', busy(check, async () => {
+      const fresh = await api('POST', '/api/updates/check');
+      draw(fresh);
+      toast(fresh.check_error ? 'GitHub could not be asked: ' + fresh.check_error : fresh.available ? 'GET.host ' + fresh.latest.version + ' is available' : 'GET.host is up to date', !!fresh.check_error);
+    }));
+    let install = null;
+    if (admin && u.available && latest && !u.reason) {
+      install = h('button', { class: 'primary' }, 'Update to ' + latest.version);
+      install.addEventListener('click', busy(install, async () => {
+        if (!(await confirmDialog('Update GET.host', `Install GET.host ${latest.version} and restart? The dashboard is gone for a few seconds; applications, databases and the proxy keep running.`, 'Update'))) return;
+        const { version } = await api('POST', '/api/updates/install');
+        put(box, h('h2', null, 'Updates'), h('p', null, `GET.host ${version} is installed and starting…`), h('p', { class: 'muted small' }, 'This page reloads once it answers.'));
+        await waitForVersion(version);
+      }));
+    }
+
+    const mode = h('select', { disabled: !admin },
+      h('option', { value: 'off' }, 'Do not look for updates'),
+      h('option', { value: 'notify' }, 'Tell me about new versions'),
+      h('option', { value: 'auto' }, 'Install new versions automatically'));
+    mode.value = u.mode;
+    const hour = h('select', { disabled: !admin }, HOURS.map((i) => h('option', { value: String(i) }, String(i).padStart(2, '0') + ':00')));
+    hour.value = String(u.hour);
+    const hourField = field('At', hour, 'Local time of this machine, and only while no deployment, backup or other job runs.');
+    const showHour = () => { hourField.hidden = mode.value !== 'auto'; };
+    showHour();
+    const saveMode = busy(null, async () => {
+      showHour();
+      const stored = await api('PUT', '/api/settings', { updates: mode.value, update_hour: hour.value });
+      mode.value = stored.updates; hour.value = stored.update_hour;
+      toast('Saved');
+    });
+    mode.addEventListener('change', saveMode);
+    hour.addEventListener('change', saveMode);
+
+    put(box,
+      h('h2', null, 'Updates'),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('span', null, 'This is GET.host ', h('strong', null, u.current || STATE.version || 'dev'), '.'), status),
+      h('p', { class: 'muted small' }, checked, ' ', latest && latest.url ? h('a', { href: latest.url, target: '_blank', rel: 'noopener noreferrer' }, 'Release on GitHub') : null),
+      u.check_error ? h('div', { class: 'notice warn', style: 'margin-bottom:12px' }, 'GitHub could not be asked: ' + u.check_error) : null,
+      u.install_error ? h('div', { class: 'notice warn', style: 'margin-bottom:12px' }, 'The last update failed: ' + u.install_error) : null,
+      u.reason ? h('div', { class: 'notice', style: 'margin-bottom:12px' }, u.reason) : null,
+      !u.release_build && !u.reason ? h('div', { class: 'notice', style: 'margin-bottom:12px' }, 'This build of GET.host is no release, so it is never updated automatically. You can still install the newest release here.') : null,
+      h('div', { class: 'row', style: 'margin-bottom:16px' }, check, install),
+      h('div', { class: 'fields' }, field('New versions', mode, admin ? 'GET.host asks GitHub every few hours. It sends nothing about this machine.' : 'Only administrators can change this.'), hourField),
+      u.available && latest && latest.notes ? h('div', { class: 'release-next' }, h('h3', null, 'New in ' + latest.version), markdown(latest.notes)) : null);
+  };
+  draw(u);
+
+  const running = releaseOf(u.current || STATE.version);
+  const list = entries.length ? entries.map((e) => h('div', { class: 'card release' },
+    h('div', { class: 'release-head' }, h('h2', null, e.version), e.date ? h('span', { class: 'muted small' }, e.date) : null, e.version === running ? h('span', { class: 'badge s-success' }, 'installed') : null),
+    markdown(e.notes))) : h('div', { class: 'empty' }, h('p', null, 'No release has been written down yet.'));
+  attach(main, h('div', { class: 'stack' }, box, list));
+}
+
+// waitForVersion asks until GET.host answers with the new version, then loads the page anew.
+async function waitForVersion(version) {
+  const want = releaseOf(version);
+  for (let i = 0; i < 120; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const st = await api('GET', '/api/auth/state');
+      if (releaseOf(st.version) === want) { location.reload(); return; }
+    } catch (e) { /* still restarting */ }
+  }
+  toast('GET.host has not come back with ' + version + ' yet. Reload the page in a while, and look at its log if it stays away.', true);
+}
+
 // ---------------------------------------------------------------- router
 
 function setTitle() {
@@ -1497,6 +1652,10 @@ async function route() {
   }
   if (!ME) return authPage(STATE.needs_setup);
   if (hash === '/login') { location.hash = '#/'; return; }
+  if (!updatesAsked) {
+    updatesAsked = true;
+    api('GET', '/api/updates').then(showUpdateDot, () => { /* no dot then */ });
+  }
   const parts = hash.split('/').filter(Boolean);
   try {
     switch (parts[0]) {
@@ -1509,6 +1668,7 @@ async function route() {
       case 'servers': return parts[1] ? await serverPage(nav, parts[1]) : await serversPage(nav);
       case 'keys': return await keysPage(nav);
       case 'settings': return await settingsPage(nav);
+      case 'changelog': return await changelogPage(nav);
       default: location.hash = '#/';
     }
   } catch (e) {

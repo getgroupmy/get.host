@@ -23,6 +23,7 @@ import (
 	"github.com/getgroupmy/get.host/internal/notify"
 	"github.com/getgroupmy/get.host/internal/store"
 	"github.com/getgroupmy/get.host/internal/templates"
+	"github.com/getgroupmy/get.host/internal/update"
 )
 
 var ok = map[string]bool{"ok": true}
@@ -62,7 +63,8 @@ var settingDefaults = map[string]string{
 	"notify_webhook_url":        "",
 	"notify_deployment_success": "0", "notify_deployment_failed": "1",
 	"notify_backup_success": "0", "notify_backup_failed": "1",
-	"notify_resource_down": "1", "notify_server_unreachable": "1",
+	"notify_resource_down": "1", "notify_server_unreachable": "1", "notify_update": "1",
+	update.SettingMode: update.DefaultMode, update.SettingHour: strconv.Itoa(update.DefaultHour),
 }
 
 func (s *Server) settingsView(u *store.User) map[string]string {
@@ -140,6 +142,16 @@ func (s *Server) cleanSetting(k, v string) (string, error) {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 65535 {
 			return "", errors.New("proxy ports must be numbers between 1 and 65535")
+		}
+		v = strconv.Itoa(n)
+	case update.SettingMode:
+		if v != "off" && v != "notify" && v != "auto" {
+			return "", errors.New("updates are off, notify or auto")
+		}
+	case update.SettingHour:
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 23 {
+			return "", errors.New("the hour for updates is a number from 0 to 23")
 		}
 		v = strconv.Itoa(n)
 	case "notify_webhook_url":
