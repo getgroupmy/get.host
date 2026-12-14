@@ -456,3 +456,9 @@ embedded).
 The architecture was inspired by studying [Coolify](https://github.com/coollabsio/coolify) (Apache-2.0):
 servers → projects → environments → resources, Traefik label routing and SSH-driven Docker. GET.host is an
 independent implementation in Go and does not reuse Coolify code.
+
+## License
+
+Copyright 2026 The GET.host authors. Licensed under the [Apache License, Version 2.0](LICENSE): you may
+use, change and distribute GET.host, also commercially, as long as you keep the license and the notices in
+[NOTICE](NOTICE) and say what you changed.
