@@ -75,7 +75,9 @@ async function request(method, path, body) {
   try {
     res = await fetch(path, init);
   } catch (e) {
-    throw new Error('GET.host cannot be reached — is it still running?');
+    const err = new Error('GET.host cannot be reached — is it still running?');
+    err.cutOff = true;
+    throw err;
   }
   if (res.status === 401 && !path.startsWith('/api/auth')) {
     ME = null;
@@ -90,9 +92,15 @@ async function failure(res) {
   const text = await res.text().catch(() => '');
   let data = {};
   try { data = JSON.parse(text) || {}; } catch (e) { /* not JSON */ }
-  const err = new Error(data.error || text.trim() || res.statusText || 'HTTP ' + res.status);
+  // GET.host answers errors in JSON. A web page instead comes from something between the browser
+  // and GET.host — Cloudflare, a tunnel, the proxy — that could not reach it: it is not shown.
+  const page = !data.error && (/^\s*</.test(text) || /html/i.test(res.headers.get('Content-Type') || ''));
+  const err = new Error(page
+    ? `GET.host did not answer: what stands between this browser and GET.host (a proxy, a tunnel, Cloudflare) answered HTTP ${res.status} in its place.`
+    : data.error || text.trim() || res.statusText || 'HTTP ' + res.status);
   err.status = res.status;
   err.data = data;
+  err.cutOff = page;
   return err;
 }
 
@@ -1272,6 +1280,24 @@ async function serverForm(existing, keyUUID) {
   });
 }
 
+// hostOf gives the host name of an address as written in the settings ("https://deploy.example.com:8443/x").
+function hostOf(addr) {
+  return String(addr).trim().toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/[/:].*$/, '');
+}
+
+// proxyBack waits for a proxy that this page reaches GET.host through to answer again, and tells
+// whether it runs.
+async function proxyBack(uuid) {
+  for (let i = 0; i < 45; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const { server } = await api('GET', '/api/servers/' + uuid);
+      return server.proxy_status === 'running';
+    } catch (e) { /* not yet */ }
+  }
+  return false;
+}
+
 async function serverPage(nav, uuid) {
   const [{ server: s, resources, key_uuid, host_key_fingerprint }, settings] = await Promise.all([api('GET', '/api/servers/' + uuid), api('GET', '/api/settings')]);
   const out = h('pre', { class: 'log hidden', style: 'min-height:120px;margin-top:14px' });
@@ -1281,18 +1307,20 @@ async function serverPage(nav, uuid) {
   const validate = h('button', null, 'Validate');
   validate.addEventListener('click', busy(validate, async () => {
     const c = await api('POST', `/api/servers/${uuid}/validate`);
-    const row = (good, label, detail) => h('div', { class: 'row', style: 'margin:4px 0' }, badge(good ? 'ready' : 'failed'), h('b', null, label), h('span', { class: 'muted' }, detail || ''));
+    const row = (good, label, detail, optional) => h('div', { class: 'row', style: 'margin:4px 0' }, good ? badge('ready') : optional ? h('span', { class: 'badge' }, 'not installed') : badge('failed'), h('b', null, label), h('span', { class: 'muted' }, detail || ''));
     put(checks, h('div', { class: 'card', style: 'margin-top:14px' }, h('h3', null, 'Checks'),
       row(c.reachable, 'Reachable', c.os ? `${c.os} ${c.arch}` : c.error),
       row(!!c.docker_version, 'Docker', c.docker_version || (c.reachable ? c.error : '')),
       row(!!c.compose_version, 'Docker Compose', c.compose_version || 'needed for compose projects and one-click services'),
       row(!!c.buildx_version, 'Docker Buildx', c.buildx_version || 'missing — Docker falls back to its old builder, which cannot build Dockerfiles that use newer features (RUN --mount, heredocs)'),
       row(c.git, 'git', c.git ? '' : 'needed for Git deployments'),
-      row(c.nixpacks, 'nixpacks', c.nixpacks ? '' : 'optional — builds apps without a Dockerfile'),
+      row(c.nixpacks, 'nixpacks', c.nixpacks ? '' : 'optional: builds Python, Go, Ruby, PHP and other apps that have no Dockerfile. Node apps and static sites build without it.', true),
       row(c.proxy_running, 'Proxy', c.proxy_running ? 'running' : 'not running')));
     setBadge(statusBadge, c.reachable ? (c.docker_version ? 'ready' : 'no-docker') : 'unreachable');
   }));
   const statusBadge = badge(s.status);
+  // the dashboard address is served by this machine's proxy: a page opened there goes through it
+  const viaProxy = s.is_local && !!settings.instance_domain && hostOf(settings.instance_domain) === location.hostname.toLowerCase();
   const proxyBadge = badge(s.proxy_status === 'running' ? 'running' : 'stopped');
   const ports = `${settings.proxy_http_port || 80} and ${settings.proxy_https_port || 443}`;
   const main = nav.layout('servers',
@@ -1308,8 +1336,22 @@ async function serverPage(nav, uuid) {
       h('div', { class: 'card' }, h('h2', null, 'Reverse proxy'),
         h('p', { class: 'muted' }, `Traefik routes your domains to the containers and gets Let’s Encrypt certificates. It listens on ports ${ports}.`),
         h('div', { class: 'row' }, proxyBadge, h('span', { class: 'grow' }),
-          h('button', { onclick: busy(null, async () => { await api('POST', `/api/servers/${uuid}/proxy/stop`); toast('Proxy stopped'); route(); }) }, 'Stop'),
-          h('button', { class: 'primary', onclick: busy(null, async () => { await api('POST', `/api/servers/${uuid}/proxy/start`); toast('Proxy started'); route(); }) }, s.proxy_status === 'running' ? 'Restart proxy' : 'Start proxy'))),
+          h('button', { onclick: busy(null, async () => {
+            if (viaProxy && !(await confirmDialog('Stop the proxy', `This dashboard comes to you through the proxy, at ${location.hostname}. Stopping the proxy takes this page away. To start it again, open GET.host at this machine's own address${settings.lan_ip ? ` (http://${settings.lan_ip}:8000 in your network)` : ' (port 8000)'}.`, 'Stop proxy', true))) return;
+            await api('POST', `/api/servers/${uuid}/proxy/stop`); toast('Proxy stopped'); route();
+          }) }, 'Stop'),
+          h('button', { class: 'primary', onclick: busy(null, async () => {
+            try {
+              await api('POST', `/api/servers/${uuid}/proxy/start`);
+            } catch (e) {
+              // The answer travels through the proxy that is being replaced and is cut off with it.
+              if (!viaProxy || !e.cutOff) throw e;
+              toast('The proxy is starting again. This page comes through it, so it waits for it…');
+              const back = await proxyBack(uuid);
+              if (!back) throw new Error('The proxy has not come back. Open GET.host at this machine\'s own address' + (settings.lan_ip ? ` (http://${settings.lan_ip}:8000)` : '') + ' and start it from there.');
+            }
+            toast('Proxy started'); route();
+          }) }, s.proxy_status === 'running' ? 'Restart proxy' : 'Start proxy'))),
       h('div', { class: 'card' }, h('h2', null, 'Maintenance'),
         h('p', { class: 'muted' }, s.is_local ? 'Docker on macOS comes from OrbStack, Docker Desktop or Colima.' : 'Install Docker on a fresh Ubuntu/Debian server, or free disk space.'),
         h('div', { class: 'row' },
