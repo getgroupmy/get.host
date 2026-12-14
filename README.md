@@ -142,9 +142,37 @@ work best with the Buildx plugin. **Validate** on a server's page shows both.
 
 ## Upgrading
 
-Pull the new version and run the installer again (`./scripts/install-macos.sh`, or
-`sudo ./scripts/install-linux.sh`). It replaces the binary and restarts GET.host; deployments that are
-running at that moment are cancelled, apps keep running. After some upgrades the dashboard asks you to sign
+GET.host updates itself from its [releases on GitHub](https://github.com/getgroupmy/get.host/releases).
+The **Changelog** page in the dashboard shows what changed in each version, the installed one marked, and
+what the newest release brings. A dot next to Changelog says that one is available. On that page an
+administrator chooses how updates come:
+
+- **Tell me about new versions** (the default). GET.host asks GitHub every six hours and sends a
+  notification once per new version (Settings → Notifications → *GET.host update*). **Update to …**
+  installs it.
+- **Install new versions automatically**, at an hour of your choice, local time. GET.host waits for an
+  hour in which no deployment, backup or other job runs, and reports the update as a notification.
+- **Do not look for updates.** GET.host then never contacts GitHub.
+
+An update downloads the release's binary for this system and checks it against the release's `SHA256SUMS`.
+It also checks that the binary starts and names the release's version. GET.host then puts it in place of
+its own and restarts. Apps, databases and the proxy keep running; the dashboard is gone for a few seconds
+and loads again by itself. The version before stays next to the binary as `gethost.previous`. To go back,
+stop GET.host, move `gethost.previous` over `gethost`, start GET.host again and set updates to
+*Tell me about new versions*. GET.host sends GitHub nothing about the machine: it asks for the newest
+release and downloads it, like a browser would.
+
+GET.host updates itself only where it can restart itself: under the launchd agent or the systemd service
+that the installers set up, from a directory it can write to. The page says why it cannot update
+otherwise. In a container, pull the new image instead. Builds that are no release (made from a checkout
+with `make` or by an installer between two releases) are never updated automatically, but **Update to …**
+works for them.
+
+From a checkout, pull and run the installer again (`./scripts/install-macos.sh`, or
+`sudo ./scripts/install-linux.sh`). It builds that checkout, replaces the binary and restarts GET.host;
+deployments that are running at that moment are cancelled, apps keep running. The installer refuses to
+replace a release newer than the checkout, so an old checkout does not take back an update
+(`GETHOST_ALLOW_DOWNGRADE=1` goes back on purpose). After some upgrades the dashboard asks you to sign
 in again; reload a dashboard page that was open during the upgrade if it keeps asking.
 
 GET.host does not change a proxy that is running. When a version starts the proxy differently, restart it
@@ -157,7 +185,8 @@ if it is not running (a running one is left as it is), deploys an application fr
 it while requests keep coming), builds one from a git repository it makes itself (with a rollback, and a
 link that leads out of the repository, which has to be refused), backs up and restores a PostgreSQL
 database and deploys a compose service. It checks that each answers at its address and removes everything
-again; all of it lives in a project of its own, `gethost-smoke-test`. It needs Python 3.9 or newer (the
+again, and stops the proxy again if it was the one to start it; all of it lives in a project of its own,
+`gethost-smoke-test`. It needs Python 3.9 or newer (the
 Xcode command line tools bring one along) and takes a few minutes, most of them for pulling images.
 
 ```bash
@@ -422,8 +451,19 @@ make mac
 
 Layout: `cmd/gethost` (entrypoint), `internal/store` (SQLite), `internal/executor` (local shell / SSH),
 `internal/docker` (command and label builders), `internal/deploy` (queue, build packs, rollouts, backups),
-`internal/scheduler`, `internal/notify`, `internal/api` (REST, auth, webhooks), `web/` (dashboard,
+`internal/scheduler`, `internal/notify`, `internal/update` (self-update), `internal/changelog`,
+`internal/api` (REST, auth, webhooks), `web/` (dashboard,
 embedded).
+
+### Releases
+
+A release is made by writing it down. Changes go into `CHANGELOG.md` under `## [Unreleased]` as they are
+made. To release them, rename that heading to the new version and date (`## [0.2.0] - 2027-01-20`, newest
+first) and push to `main`. `.github/workflows/release.yml` sees a version whose tag does not exist yet. It
+runs the tests, builds GET.host for macOS and Linux on Apple silicon/arm64 and amd64 and writes
+`SHA256SUMS`. It then publishes the release `v0.2.0` with the changelog's section as its notes, and
+installations find it from there. `go test ./internal/changelog/` checks the file's format, and the
+dashboard shows the released sections only.
 
 ## Security notes
 

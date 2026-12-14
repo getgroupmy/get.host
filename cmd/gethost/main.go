@@ -25,6 +25,7 @@ import (
 	"github.com/getgroupmy/get.host/internal/notify"
 	"github.com/getgroupmy/get.host/internal/scheduler"
 	"github.com/getgroupmy/get.host/internal/store"
+	"github.com/getgroupmy/get.host/internal/update"
 	"github.com/getgroupmy/get.host/web"
 )
 
@@ -132,8 +133,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// restart stops GET.host like a signal does; its service (launchd, systemd) starts it again
+	ctx, restart := context.WithCancel(sigCtx)
+	defer restart()
 
 	n := &notify.Notifier{Store: st}
 	eng := deploy.New(st, *dataDir, n)
@@ -147,8 +151,17 @@ func main() {
 		(&scheduler.Scheduler{Store: st, Engine: eng, Notifier: n}).Run(ctx)
 	}()
 
+	// new releases: GETHOST_UPDATE_REPO and GETHOST_UPDATE_API point elsewhere than GitHub's
+	// getgroupmy/get.host (a fork, a test)
+	updates := &update.Auto{
+		Updater: &update.Updater{Current: version, Repo: os.Getenv("GETHOST_UPDATE_REPO"), API: os.Getenv("GETHOST_UPDATE_API")},
+		Store:   st, Idle: eng.Idle, Notify: n.Notify,
+		Restart: func() { log.Printf("restarting to run the update"); restart() },
+	}
+	go updates.Run(ctx)
+
 	dashboard := &api.Server{
-		Store: st, Engine: eng, Web: web.Files, Port: port, Version: version,
+		Store: st, Engine: eng, Web: web.Files, Port: port, Version: version, Updates: updates,
 		ProxySecret: proxySecret, DeviceKey: []byte(deviceSecret), SessionKey: []byte(sessionSecret), TrustedProxies: trusted,
 	}
 	dashboard.LogSharedDashboardName()

@@ -39,7 +39,33 @@ command -v go >/dev/null || { echo "Install Go 1.26 or newer first (https://go.d
 # Built next to its destination and moved into place: the running binary cannot be written to.
 # The build keeps its caches in root's home and does not ask git about the checkout, which may
 # belong to another user.
+# GET.host may have updated itself to a release newer than this checkout: building the checkout would
+# take that back. Release parts are compared (v0.2.0-3-gabc1234 is 0.2.0); builds that are no release
+# compare with nothing.
+release_part() { echo "$1" | sed -n 's/^v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'; }
+release_newer() { # $1 is a later release than $2
+  local i x y
+  for i in 1 2 3; do
+    x=$(echo "$1" | cut -d. -f$i); y=$(echo "$2" | cut -d. -f$i)
+    [ "$x" -gt "$y" ] && return 0
+    [ "$x" -lt "$y" ] && return 1
+  done
+  return 1
+}
+refuse_downgrade() { # $1 the installed binary, $2 the version this checkout builds
+  local have new
+  [ -x "$1" ] || return 0
+  have=$(release_part "$("$1" version 2>/dev/null | awk '{print $2}')")
+  new=$(release_part "$2")
+  if [ -n "$have" ] && [ -n "$new" ] && release_newer "$have" "$new" && [ "${GETHOST_ALLOW_DOWNGRADE:-}" != 1 ]; then
+    echo "GET.host $have is installed, and this checkout builds $2: that would go back to an older version."
+    echo "Bring the checkout up to date (git pull) and run this script again."
+    echo "To go back on purpose: GETHOST_ALLOW_DOWNGRADE=1 $0"
+    exit 1
+  fi
+}
 VERSION="$(cd "$REPO" && git describe --tags --always 2>/dev/null || echo dev)"
+refuse_downgrade /usr/local/bin/gethost "$VERSION"
 if ! (cd "$REPO" && HOME="$ROOT_HOME" CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w -X main.version=$VERSION" -o /usr/local/bin/gethost.new ./cmd/gethost); then
   echo "The build failed. GET.host needs Go 1.26 or newer (https://go.dev/dl/); this machine has: $(go version 2>/dev/null || echo unknown)"
   exit 1

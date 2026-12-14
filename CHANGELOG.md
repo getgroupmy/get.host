@@ -1,0 +1,28 @@
+# Changelog
+
+What changed in each version of GET.host. The newest version comes first.
+
+A new version is published by adding its section here, above the previous one, as
+`## [X.Y.Z] - YYYY-MM-DD`. When that reaches `main`, the release workflow builds GET.host for macOS and
+Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
+their Changelog page and, where that is switched on, install it themselves.
+
+## [0.1.0] - 2026-12-14
+
+The first release.
+
+### Added
+
+- Deploy applications from Git (Dockerfile, Nixpacks, Node, static sites, docker-compose) or from images,
+  without a gap: a new version takes requests only once it answers.
+- Rollbacks to the builds of the last versions, and push-to-deploy from GitHub, GitLab or any CI.
+- Databases (PostgreSQL, MySQL, MariaDB, MongoDB, Redis, Valkey) with scheduled backups, downloads and
+  restores.
+- One-click services, or your own compose file.
+- Traefik proxy with Let's Encrypt, path routing and generated addresses that need no DNS setup.
+- This Mac plus any number of Linux servers over SSH, with pinned host keys.
+- Notifications to Slack, Discord, ntfy or any JSON webhook, a REST API with tokens, several users.
+- Installers for macOS (launchd) and Linux (systemd), and `scripts/smoke-test.py` to check an
+  installation end to end.
+- This changelog in the dashboard, and updates: GET.host finds new releases, installs one when you click
+  **Update to …**, or installs it by itself at an hour you choose.

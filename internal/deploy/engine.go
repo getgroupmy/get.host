@@ -461,6 +461,17 @@ func (e *Engine) Wait(timeout time.Duration) bool {
 	}
 }
 
+// Idle reports whether nothing is running or waiting: no deployment, action, backup, restore or
+// Docker install. A restart of GET.host at such a moment interrupts nothing.
+func (e *Engine) Idle() bool {
+	e.mu.Lock()
+	idle := len(e.queue) == 0 && len(e.jobs) == 0 && len(e.busy) == 0 && len(e.parked) == 0 && len(e.dbJobs) == 0
+	e.mu.Unlock()
+	e.installMu.Lock()
+	defer e.installMu.Unlock()
+	return idle && len(e.installing) == 0
+}
+
 // background runs fn as a tracked job that Wait waits for.
 func (e *Engine) background(fn func(ctx context.Context)) {
 	e.wg.Add(1)

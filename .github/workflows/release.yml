@@ -1,0 +1,76 @@
+name: Release
+
+# A release is made by writing it down: when a push to main brings a new "## [X.Y.Z] - date" section
+# to the top of CHANGELOG.md, this builds GET.host for every system it runs on and publishes the
+# release vX.Y.Z with that section as its notes. GET.host installations find it there (Changelog page).
+# A version whose tag already exists is left alone, so pushes that only touch older sections do nothing.
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the tags, to see whether this version was released already
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Version from CHANGELOG.md
+        id: v
+        run: |
+          version=$(go run ./internal/changelog/notes -version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is released already: nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing v$version."
+          fi
+
+      - name: Vet and test
+        if: steps.v.outputs.skip != 'true'
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build
+        if: steps.v.outputs.skip != 'true'
+        env:
+          VERSION: v${{ steps.v.outputs.version }}
+        run: |
+          mkdir dist
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            os=${target%/*} arch=${target#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false \
+              -ldflags "-s -w -X main.version=$VERSION" -o "dist/gethost-$os-$arch" ./cmd/gethost
+          done
+          (cd dist && sha256sum gethost-* > SHA256SUMS && cat SHA256SUMS)
+          # GET.host refuses a download that does not name the release's version: so does this.
+          out=$(dist/gethost-linux-amd64 version)
+          echo "$out"
+          [ "$(echo "$out" | awk '{print $2}')" = "$VERSION" ]
+
+      - name: Publish
+        if: steps.v.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: v${{ steps.v.outputs.version }}
+        run: |
+          go run ./internal/changelog/notes -notes > dist/NOTES.md
+          gh release create "$VERSION" dist/gethost-* dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "GET.host $VERSION" --notes-file dist/NOTES.md

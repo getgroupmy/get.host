@@ -20,6 +20,7 @@ import (
 	"github.com/getgroupmy/get.host/internal/deploy"
 	"github.com/getgroupmy/get.host/internal/docker"
 	"github.com/getgroupmy/get.host/internal/store"
+	"github.com/getgroupmy/get.host/internal/update"
 )
 
 type Server struct {
@@ -39,6 +40,8 @@ type Server struct {
 	// SessionKey is what the keys of browser sessions are made with (see sessionKey). Left empty, one
 	// is made up for this run, and browsers sign in again after a restart.
 	SessionKey []byte
+	// Updates finds and installs new releases; nil where this run cannot (tests).
+	Updates *update.Auto
 
 	limiter     loginLimiter
 	setupMu     sync.Mutex
@@ -80,6 +83,10 @@ func (s *Server) Handler() http.Handler {
 	a("DELETE /api/tokens/{id}", s.deleteToken)
 	a("GET /api/settings", s.getSettings)
 	admin("PUT /api/settings", s.putSettings)
+	a("GET /api/changelog", s.getChangelog)
+	a("GET /api/updates", s.getUpdates)
+	admin("POST /api/updates/check", s.checkUpdates)
+	admin("POST /api/updates/install", s.installUpdate)
 	admin("POST /api/settings/test-notification", s.testNotification)
 	a("GET /api/audit", s.audit)
 	a("GET /api/overview", s.overview)
