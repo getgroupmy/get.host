@@ -166,6 +166,60 @@ func TestProxyIsStartedWithTheRouteKey(t *testing.T) {
 	}
 }
 
+// What Docker 29 prints when a published port is taken, by a program on the machine and by another
+// container, and when the image of the proxy cannot be fetched on its first start.
+const (
+	startRefusedProgram   = "Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint gethost-proxy (e5c642e258db083556b3f14c05ac2cb753fd6c8620b8a842757800c2bce6b87e): failed to bind host port 0.0.0.0:80/tcp: address already in use\nfailed to start containers: gethost-proxy\n"
+	startRefusedContainer = "Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint gethost-proxy (3a64ba2b6cf38f824f3ba8f3a0b8c3942f0d0afe7d745ed442b00f3fce6c9828): Bind for 0.0.0.0:443 failed: port is already allocated\nfailed to start containers: gethost-proxy\n"
+	createRefusedRegistry = "Unable to find image 'traefik:v3.8' locally\nError response from daemon: failed to resolve reference \"docker.io/library/traefik:v3.8\": failed to do request: Head \"https://registry-1.docker.io/v2/library/traefik/manifests/v3.8\": dial tcp: lookup registry-1.docker.io on 192.168.5.1:53: read udp 192.168.5.1:36351->192.168.5.1:53: i/o timeout\n"
+)
+
+func TestProxyThatCannotStartSaysWhy(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		out     string
+		want    []string
+		hint    bool
+		without string
+	}{
+		{"a program on the machine has the port", startRefusedProgram, []string{"failed to bind host port 0.0.0.0:80/tcp: address already in use"}, true, "failed to start containers"},
+		{"another container has the port", startRefusedContainer, []string{"Bind for 0.0.0.0:443 failed: port is already allocated"}, true, "failed to start containers"},
+		{"the registry cannot be reached", createRefusedRegistry, []string{"lookup registry-1.docker.io", "i/o timeout"}, false, "Unable to find image"},
+		{"Docker says nothing about a daemon", "first line\nlast line\n", []string{"could not start the proxy: last line"}, false, "first line"},
+		{"Docker says nothing at all", "", []string{"could not start the proxy: exit status 1"}, false, "\n"},
+	} {
+		f := newFixture(t)
+		f.ex.handle = func(_ context.Context, cmd string) (string, error) {
+			if strings.Contains(cmd, "docker start "+docker.ProxyContainer) {
+				return c.out, errors.New("exit status 1")
+			}
+			return "", nil
+		}
+		sv, err := f.st.ServerByID(f.db.ServerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.e.StartProxy(context.Background(), sv, "", 8000)
+		if err == nil {
+			t.Fatalf("%s: the proxy is reported as started", c.name)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: the reason is not given (%q is missing):\n%v", c.name, w, err)
+			}
+		}
+		if strings.Contains(err.Error(), c.without) {
+			t.Errorf("%s: %q says nothing and is in the way:\n%v", c.name, c.without, err)
+		}
+		if hinted := strings.Contains(err.Error(), "uses port 80 or 443") && strings.Contains(err.Error(), "Proxy HTTP port"); hinted != c.hint {
+			t.Errorf("%s: hint about the ports given: %v, wanted: %v\n%v", c.name, hinted, c.hint, err)
+		}
+		if cur, _ := f.st.ServerByID(sv.ID); cur.ProxyStatus != "stopped" {
+			t.Errorf("%s: the proxy is recorded as %q", c.name, cur.ProxyStatus)
+		}
+	}
+}
+
 // ---------------- compose ----------------
 
 // composeWorld answers for a server that runs a compose project: model is what compose resolves the

@@ -70,9 +70,15 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8000/healthz
           sudo systemctl stop gethost
           ! curl -fsS -m 3 -o /dev/null http://127.0.0.1:8000/healthz
-      - name: What GET.host logged
+      - name: What GET.host and Docker say
         if: always()
-        run: sudo journalctl -u gethost --no-pager -n 200 || true
+        run: |
+          sudo journalctl -u gethost --no-pager -n 200 || true
+          sudo docker ps -a || true
+          # a container that could not start keeps the reason
+          sudo docker inspect -f '{{.Name}} {{.State.Status}} {{.State.Error}}' gethost-proxy || true
+          sudo ss -ltnp | grep -E ':(80|443|8000)[[:space:]]' || true
+          sudo journalctl -u docker --no-pager -n 80 || true
 
   mac-docker:
     # The Macs with Apple silicon of the CI cannot run a Docker machine; the Intel ones can. Same macOS,

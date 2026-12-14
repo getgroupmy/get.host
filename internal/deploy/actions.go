@@ -332,17 +332,24 @@ func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomai
 	if err != nil {
 		return err
 	}
+	httpPort := atoiDefault(e.Store.Setting("proxy_http_port", "80"), 80)
+	httpsPort := atoiDefault(e.Store.Setting("proxy_https_port", "443"), 443)
 	cmd := docker.StartProxy(docker.ProxyOptions{
 		RouteKey:    key,
 		ACMEEmail:   e.acmeEmail(),
 		DynamicDir:  dyn,
-		HTTPPort:    atoiDefault(e.Store.Setting("proxy_http_port", "80"), 80),
-		HTTPSPort:   atoiDefault(e.Store.Setting("proxy_https_port", "443"), 443),
+		HTTPPort:    httpPort,
+		HTTPSPort:   httpsPort,
 		LogRotation: docker.SupportsLogRotation(driver),
 	})
 	if out, err := ex.Output(ctx, docker.PrivateDir(ex.BaseDir())+" && "+cmd); err != nil {
 		e.Store.SetProxyStatus(sv.ID, "stopped")
-		return fmt.Errorf("could not start the proxy: %s", firstLine(lastLine(out), err))
+		why := whyDockerFailed(out, err)
+		if portTaken(why) {
+			why += fmt.Sprintf(". Something else on this server uses port %d or %d: stop it, or give the proxy other ports in the settings "+
+				"(Proxy HTTP port, Proxy HTTPS port)", httpPort, httpsPort)
+		}
+		return fmt.Errorf("could not start the proxy: %s", why)
 	}
 	// a wrong flag or a missing socket makes Traefik exit right away: look again before reporting success
 	sleep(ctx, proxySettle)
@@ -367,6 +374,32 @@ func (e *Engine) StartProxy(ctx context.Context, sv *store.Server, instanceDomai
 
 // proxySettle is how long a proxy that was just started is left alone before it is looked at.
 var proxySettle = 2 * time.Second
+
+// whyDockerFailed picks, from what a chain of docker commands printed, the line that gives the reason
+// for its failure. Docker's client closes some failures with a line that only names the container
+// ("failed to start containers: gethost-proxy") after the reason the daemon gave, and a first pull
+// puts its progress in front of both: then neither the first line nor the last says what went wrong.
+func whyDockerFailed(out string, err error) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); strings.Contains(line, "Error response from daemon") {
+			return line
+		}
+	}
+	return firstLine(lastLine(out), err)
+}
+
+// portTaken tells whether Docker could not publish a port because something else has it: another
+// container ("port is already allocated"), a program on the machine ("address already in use") or,
+// in the words of Docker Desktop, "Ports are not available".
+func portTaken(reason string) bool {
+	for _, s := range []string{"port is already allocated", "address already in use", "Ports are not available"} {
+		if strings.Contains(reason, s) {
+			return true
+		}
+	}
+	return false
+}
 
 func lastLine(s string) string {
 	s = strings.TrimSpace(s)
