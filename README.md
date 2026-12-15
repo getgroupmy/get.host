@@ -31,6 +31,9 @@ Linux box.
   versions are kept (a setting); an older version is built again from its commit.
 - **Push-to-deploy**: GitHub webhooks (HMAC-verified), GitLab webhooks (token) or a generic deploy URL for
   any CI. Branch filtering is built in.
+- **Pull request previews and commit statuses**: a pull request from a branch of the repository is deployed
+  at an address of its own and removed when it closes; with a GitHub token, every deployment shows on its
+  commit and pull request. See [GitHub: previews and commit statuses](#github-previews-and-commit-statuses).
 - **Databases**: PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey. Credentials are generated for you,
   with internal and public connection URLs, hourly/daily/weekly backups, retention, download and one-click
   restore.
@@ -338,6 +341,36 @@ Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASS
   that proxy's addresses (comma-separated addresses or networks, e.g. `127.0.0.1,10.0.0.0/8`), so that
   sign-in protection sees the real client addresses instead of the proxy's.
 
+## GitHub: previews and commit statuses
+
+**Commit statuses.** In *Settings → GitHub*, an administrator stores a fine-grained personal access token
+for the repositories you deploy, with the permission *Commit statuses: Read and write*. GitHub checks the
+token when it is saved; it is never shown again. From then on each deployment of an application from a
+GitHub repository is shown on its commit, and on its pull request: *pending* once the commit is checked
+out, then a tick or a cross. The link leads to the application when it went live, else to the
+deployment's log in the dashboard (set a dashboard domain for a link that works outside your network).
+Rollbacks are not reported again. A status that GitHub refuses is noted in the deployment's log.
+
+**Previews.** Tick *Preview deployments for pull requests* in an application's configuration, and let
+its GitHub webhook send *Pull requests* as well as *Pushes* (Webhooks tab). Then:
+
+- Opening a pull request deploys a preview: a copy of the application built from the pull request's
+  branch, named `<app>-pr-<n>`, at an address of its own. Each new commit on the branch deploys it again,
+  and closing (or merging) the pull request removes it with its data.
+- **Pull requests from forks are never built.** A Dockerfile runs commands while it is built, so on a
+  public repository anyone could otherwise run programs on your server. Only branches of the repository
+  itself are previewed, so only people who can push to it can start one.
+- A preview gets the application's configuration and variables, **secrets included**, as they are at
+  each push. Volumes and host ports are left out, so a preview never writes the application's files or
+  takes its ports. Use variables that point previews at test services where that matters.
+- The address is `pr-<n>-<app>.<wildcard domain>`, one level under the wildcard domain, so a wildcard
+  certificate (such as Cloudflare's for `*.example.com`) covers it; `*.<wildcard domain>` has to lead to
+  the proxy. Without a wildcard domain, an application on a generated sslip.io or `.localhost` address gets
+  a name next to it. Otherwise previews cannot be switched on.
+- At most 10 previews per application; compose projects and images have none.
+- Behind Cloudflare Access or another sign-in in front of GET.host, let `/webhooks/*` through, or GitHub
+  cannot deliver its events.
+
 ## Databases and backups
 
 - Backups are compressed dumps, stored below the data directory of the server that runs the database and
@@ -481,6 +514,9 @@ dashboard shows the released sections only.
 - Every address of the dashboard is signed in to by itself: `https://paas.example.com` through the proxy
   and `http://paas.example.com:8000` directly are two sessions that do not disturb each other.
 - Backups are downloaded through a link that works for one minute.
+- Pull requests from forks are never built or deployed. Previews receive the application's variables,
+  secrets included. The GitHub token is stored on the server and only ever sent to GitHub; the dashboard
+  shows whose it is, never the token.
 - Secrets are masked in deployment logs. Env files are written with mode 0600 and deleted right after the
   container has been created.
 - SSH host keys are pinned on first connect (trust on first use). A server that presents another key later

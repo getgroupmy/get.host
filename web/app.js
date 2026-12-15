@@ -513,6 +513,7 @@ function kindLabel(r) {
   const c = r.config || {};
   if (r.kind === 'database') return c.engine || 'database';
   if (r.kind === 'service') return 'service · ' + (c.template || 'compose');
+  if (r.pr_number) return 'preview · PR #' + r.pr_number;
   return 'app · ' + (c.source === 'image' ? 'image' : (c.build_pack || 'git'));
 }
 
@@ -657,7 +658,7 @@ async function resourcePage(nav, uuid, tab) {
   if (r.kind !== 'database') tabs.push(['env', 'Variables']);
   tabs.push(['deployments', r.kind === 'database' ? 'History' : 'Deployments'], ['logs', 'Logs']);
   if (r.kind === 'database') tabs.push(['backups', 'Backups']);
-  if (r.kind === 'application' && r.config.source === 'git') tabs.push(['webhooks', 'Webhooks']);
+  if (r.kind === 'application' && r.config.source === 'git' && !r.pr_number) tabs.push(['webhooks', 'Webhooks']);
   tabs.push(['danger', 'Danger zone']);
   if (!tabs.some(([k]) => k === tab)) tab = 'overview';
 
@@ -694,7 +695,8 @@ async function resourcePage(nav, uuid, tab) {
 
   const main = nav.layout('projects',
     pageHead(h('span', { class: 'row' }, r.name, statusBadge), kindLabel(r) + ' on ' + r.server_name, actionBox,
-      [h('a', { href: '#/projects' }, 'Projects'), ' / ', h('a', { href: '#/env/' + r.environment_uuid }, r.project_name + ' · ' + r.environment_name)]),
+      [h('a', { href: '#/projects' }, 'Projects'), ' / ', h('a', { href: '#/env/' + r.environment_uuid }, r.project_name + ' · ' + r.environment_name),
+        r.parent_uuid ? [' / ', h('a', { href: '#/r/' + r.parent_uuid }, r.parent_name)] : null]),
     h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('a', { href: `#/r/${uuid}/${k}`, class: k === tab ? 'active' : '' }, l))));
   const body = h('div');
   attach(main, body);
@@ -709,6 +711,7 @@ async function tabOverview(r, body, nav) {
   const c = r.config;
   const dl = h('dl', { class: 'kv' });
   const add = (k, v) => attach(dl, h('dt', null, k), h('dd', null, v));
+  if (r.pr_number) attach(body, previewNotice(r));
   if (r.urls.length) add('URLs', h('div', null, r.urls.map((u) => h('div', null, h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, u)))));
   if (r.kind === 'application') {
     if (c.source === 'git') { add('Repository', h('span', { class: 'mono' }, c.git_url)); add('Branch', c.branch); add('Build pack', c.build_pack); }
@@ -739,9 +742,31 @@ async function tabOverview(r, body, nav) {
   } else if (r.kind === 'application' && c.build_pack !== 'compose') {
     attach(body, h('p', { class: 'hint', style: 'margin-top:12px' }, 'Other apps on the same server reach this one at the internal address (Docker network "gethost").'));
   }
+  if (c.previews || (r.previews || []).length) attach(body, previewList(r));
   if (deps.length) {
     attach(body, h('h2', { style: 'margin:22px 0 10px' }, r.kind === 'database' ? 'History' : 'Latest deployments'), deploymentTable(r, deps.slice(0, 5)));
   }
+}
+
+// previewNotice says on the pages of a preview what it is and where its settings come from.
+function previewNotice(r) {
+  const pr = r.pr_url ? h('a', { href: r.pr_url, target: '_blank', rel: 'noopener noreferrer' }, 'pull request #' + r.pr_number) : 'pull request #' + r.pr_number;
+  return h('div', { class: 'notice', style: 'margin-bottom:14px' }, 'Preview of ', h('a', { href: '#/r/' + r.parent_uuid }, r.parent_name || 'its application'), ' for ', pr,
+    '. Each new commit on the branch deploys it again with the settings and variables of ', r.parent_name || 'the application', ' (changes made here are replaced then), and closing the pull request removes it.');
+}
+
+// previewList shows the previews of an application, one per open pull request.
+function previewList(r) {
+  const list = r.previews || [];
+  return h('div', null, h('h2', { style: 'margin:22px 0 10px' }, 'Pull request previews'),
+    list.length ? h('div', { class: 'card flush' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, 'Status'), h('th', null, 'Pull request'), h('th', null, 'Branch'), h('th', null, 'Address'))),
+      h('tbody', null, list.map((p) => h('tr', { class: 'click', onclick: rowOpen('#/r/' + p.uuid) },
+        h('td', null, h('a', { class: 'rowlink', href: '#/r/' + p.uuid, title: 'Open this preview' }, badge(p.status))),
+        h('td', null, p.pr_url ? h('a', { href: p.pr_url, target: '_blank', rel: 'noopener noreferrer', onclick: (e) => e.stopPropagation() }, '#' + p.pr_number) : '#' + p.pr_number),
+        h('td', { class: 'mono small' }, p.branch),
+        h('td', { class: 'small' }, p.urls.length ? h('a', { href: p.urls[0], target: '_blank', rel: 'noopener noreferrer', onclick: (e) => e.stopPropagation() }, p.urls[0].replace(/^https?:\/\//, '')) : '—')))))) :
+      h('div', { class: 'empty' }, r.config.previews ? 'No open pull requests from branches of the repository. Opening one deploys a preview (the webhook has to send pull request events, see Webhooks).' : 'Previews are switched off: these are removed as their pull requests close.'));
 }
 
 function deploymentTable(r, deps, withRollback) {
@@ -999,10 +1024,13 @@ async function tabEnv(r, body, nav) {
 function tabWebhooks(r, body) {
   const w = r.webhooks || {};
   const secret = r.config.webhook_secret;
+  const events = r.config.previews
+    ? 'Events: “Let me select individual events”, then Pushes and Pull requests (pull requests deploy previews).'
+    : 'Events: just the push event.';
   attach(body,
     r.config.auto_deploy ? null : h('div', { class: 'notice warn', style: 'margin-bottom:14px' }, 'Automatic deployment is switched off (Configuration tab): pushes are ignored. The URL for CI jobs below still deploys.'),
     h('div', { class: 'card stack' },
-      h('div', null, h('h3', null, 'GitHub, Gitea, Forgejo'), h('p', { class: 'muted' }, 'Repository → Settings → Webhooks → Add webhook. Content type: application/json. Events: just the push event.'),
+      h('div', null, h('h3', null, 'GitHub, Gitea, Forgejo'), h('p', { class: 'muted' }, 'Repository → Settings → Webhooks → Add webhook. Content type: application/json. ' + events),
         field('Payload URL', copyField(w.github)), field('Secret', copyField(secret, true))),
       h('div', null, h('h3', null, 'GitLab'), h('p', { class: 'muted' }, 'Settings → Webhooks. Trigger: Push events. Secret token: the secret above.'), field('URL', copyField(w.gitlab))),
       h('div', null, h('h3', null, 'Any CI job, script or other git host'), h('p', { class: 'muted' }, 'A POST to this URL deploys the latest commit (add &commit=<sha> for a specific one). The secret is part of the URL: treat it like a password.'), field('URL', copyField(w.generic, true))),
@@ -1130,7 +1158,9 @@ async function tabConfig(r, body, nav) {
       port_mappings: h('textarea', { rows: 2, placeholder: '8080:80', spellcheck: 'false' }, (c.port_mappings || []).join('\n')),
       volumes: h('textarea', { rows: 2, placeholder: 'data:/app/data\n/Users/me/files:/files', spellcheck: 'false' }, (c.volumes || []).join('\n')),
       auto_deploy: h('input', { type: 'checkbox', checked: c.auto_deploy }),
+      previews: h('input', { type: 'checkbox', checked: !!c.previews }),
     };
+    if (r.pr_number) attach(card, previewNotice(r));
     attach(card,
       h('h3', { style: 'margin-top:8px' }, 'Source'),
       git ? field('Repository URL', f.git_url, 'An access token in the URL is stored, but shown as ********. Leave the stars in place to keep it.') : field('Image', f.image),
@@ -1145,7 +1175,9 @@ async function tabConfig(r, body, nav) {
       field('Volumes', f.volumes, 'name:/path for a named volume, or an absolute path on the server.'),
       h('div', { class: 'fields' }, field('Memory limit', f.memory_limit), field('CPU limit', f.cpu_limit), field('Platform', f.platform), field('Images kept for rollback', f.keep_images),
         field('Rollout', f.rollout, 'Automatic: the new version starts next to the old one and takes over once it is up. With volumes the old version stops first, so two copies never write the same files. Host ports and a changed port always make the old version stop first.')),
-      git ? h('label', { class: 'check', style: 'margin-bottom:14px' }, f.auto_deploy, 'Deploy automatically on push (see Webhooks)') : null);
+      git ? h('label', { class: 'check', style: 'margin-bottom:14px' }, f.auto_deploy, 'Deploy automatically on push (see Webhooks)') : null,
+      git && !r.pr_number ? h('div', { style: 'margin-bottom:14px' }, h('label', { class: 'check' }, f.previews, 'Preview deployments for pull requests'),
+        h('p', { class: 'hint' }, 'A pull request from a branch of this repository is deployed as a copy of this app, with its variables (secrets included), at an address of its own; closing it removes the copy. Pull requests from forks are never built. Needs a wildcard domain in Settings, or a generated sslip.io address, and pull request events in the webhook. Not for compose projects; at most 10 at once.')) : null);
     collect = () => Object.assign({}, c, {
       git_url: f.git_url.value.trim(), branch: f.branch.value.trim(), base_dir: f.base_dir.value.trim(), image: f.image.value.trim(),
       build_pack: git ? f.build_pack.value : 'image', git_key_id: f.git_key_id.value ? +f.git_key_id.value : null,
@@ -1153,7 +1185,7 @@ async function tabConfig(r, body, nav) {
       install_command: f.install_command.value, build_command: f.build_command.value, start_command: f.start_command.value, publish_dir: f.publish_dir.value.trim(),
       port: +f.port.value, health_path: f.health_path.value.trim(), memory_limit: f.memory_limit.value.trim(), cpu_limit: f.cpu_limit.value.trim(), platform: f.platform.value,
       keep_images: +f.keep_images.value || 3, rollout: f.rollout.value, domains: lines(f.domains.value), port_mappings: lines(f.port_mappings.value), volumes: lines(f.volumes.value),
-      auto_deploy: f.auto_deploy.checked,
+      auto_deploy: f.auto_deploy.checked, previews: f.previews.checked,
     });
   } else if (r.kind === 'database') {
     const engine = engines.find((e) => e.id === c.engine) || { has_users: true, has_root: false };
@@ -1419,9 +1451,36 @@ function keyForm() {
 
 // ---------------------------------------------------------------- settings
 
+// githubCard keeps the token GET.host reports deployments to GitHub with. The token is sent once
+// and never shown again: the page only learns whose it is.
+function githubCard(state) {
+  const box = h('div', { class: 'card' });
+  const render = (st) => {
+    const token = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: st.configured ? 'Paste a new token to replace it' : 'github_pat_…' });
+    const save = h('button', { class: 'primary' }, st.configured ? 'Replace token' : 'Save token');
+    save.addEventListener('click', busy(save, async () => {
+      if (!token.value.trim()) { toast('Paste a token first', 'error'); return; }
+      render(await api('PUT', '/api/github', { token: token.value }));
+      toast('GitHub token saved');
+    }));
+    const remove = st.configured ? h('button', { class: 'danger', onclick: busy(null, async () => {
+      if (!(await confirmDialog('Remove GitHub token', 'Deployments are no longer reported to GitHub. Remove the token?', 'Remove', true))) return;
+      render(await api('PUT', '/api/github', { token: '' }));
+      toast('GitHub token removed');
+    }) }, 'Remove') : null;
+    put(box, h('h2', null, 'GitHub'),
+      h('p', { class: 'muted' }, 'With a token, each deployment of an app from a GitHub repository shows on its commit and pull request: pending while it runs, then a tick or a cross that links to the app or to the deployment’s log.'),
+      st.configured ? h('div', { class: 'notice', style: 'margin-bottom:14px' }, 'Connected as ', h('strong', null, st.login || 'an unknown account'), '.') : null,
+      field('Token', token, 'A fine-grained personal access token (GitHub → Settings → Developer settings) for the repositories you deploy, with the permission “Commit statuses: Read and write”. It is checked with GitHub, then stored on this machine and never shown again.'),
+      h('div', { class: 'row' }, save, remove));
+  };
+  render(state || { configured: false });
+  return box;
+}
+
 async function settingsPage(nav) {
   const admin = ME.is_admin;
-  const [s, tokens, users] = await Promise.all([api('GET', '/api/settings'), api('GET', '/api/tokens'), admin ? api('GET', '/api/users') : []]);
+  const [s, tokens, users, gh] = await Promise.all([api('GET', '/api/settings'), api('GET', '/api/tokens'), admin ? api('GET', '/api/users') : [], admin ? api('GET', '/api/github') : null]);
   const inp = (k, ph) => h('input', { value: s[k] || '', placeholder: ph || '', disabled: !admin, spellcheck: 'false' });
   const chk = (k) => h('input', { type: 'checkbox', checked: s[k] === '1', disabled: !admin });
   const f = {
@@ -1469,6 +1528,8 @@ async function settingsPage(nav) {
         await api('POST', '/api/settings/test-notification', { url: f.notify_webhook_url.value.trim() });
         toast('Test sent');
       }) }, 'Send test')) : null),
+
+    admin ? githubCard(gh) : null,
 
     h('div', { class: 'card' }, h('h2', null, 'API tokens'),
       h('p', { class: 'muted' }, 'Use with Authorization: Bearer <token> against /api/*. For example: curl -X POST -H "Authorization: Bearer $TOKEN" ' + location.origin + '/api/resources/<uuid>/deploy'),

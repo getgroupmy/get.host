@@ -22,6 +22,7 @@ import (
 	"github.com/getgroupmy/get.host/internal/api"
 	"github.com/getgroupmy/get.host/internal/deploy"
 	"github.com/getgroupmy/get.host/internal/docker"
+	"github.com/getgroupmy/get.host/internal/github"
 	"github.com/getgroupmy/get.host/internal/notify"
 	"github.com/getgroupmy/get.host/internal/scheduler"
 	"github.com/getgroupmy/get.host/internal/store"
@@ -141,6 +142,10 @@ func main() {
 
 	n := &notify.Notifier{Store: st}
 	eng := deploy.New(st, *dataDir, n)
+	// deployments of GitHub repositories are reported as commit statuses (with a token in the
+	// settings); GETHOST_GITHUB_API points elsewhere than GitHub's API
+	githubAPI := os.Getenv("GETHOST_GITHUB_API")
+	eng.Reporter = &github.Reporter{Store: st, API: githubAPI}
 	eng.Start(ctx, *workers)
 	if err := eng.WriteInstanceRoute(st.Setting("instance_domain", ""), port); err != nil {
 		log.Printf("could not write the dashboard route for the proxy: %v", err)
@@ -161,7 +166,7 @@ func main() {
 	go updates.Run(ctx)
 
 	dashboard := &api.Server{
-		Store: st, Engine: eng, Web: web.Files, Port: port, Version: version, Updates: updates,
+		Store: st, Engine: eng, Web: web.Files, Port: port, Version: version, Updates: updates, GitHubAPI: githubAPI,
 		ProxySecret: proxySecret, DeviceKey: []byte(deviceSecret), SessionKey: []byte(sessionSecret), TrustedProxies: trusted,
 	}
 	dashboard.LogSharedDashboardName()

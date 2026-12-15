@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/getgroupmy/get.host/internal/docker"
 	"github.com/getgroupmy/get.host/internal/store"
@@ -338,5 +340,76 @@ func TestBuildNeedsAGitThatWorks(t *testing.T) {
 	}
 	if f.ex.ran(" fetch ") || f.ex.ran("git -c init.defaultBranch") {
 		t.Error("git was started although the server has none that works")
+	}
+}
+
+// fakeReporter records what the engine tells the git host.
+type fakeReporter struct {
+	mu     sync.Mutex
+	states []string
+	fail   bool
+}
+
+func (f *fakeReporter) Report(_ *store.Resource, _ *store.Deployment, sha, state string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.states = append(f.states, sha[:7]+" "+state)
+	if f.fail {
+		return errors.New("GitHub does not accept the token")
+	}
+	return nil
+}
+
+// await waits until the reports are want, and fails the test where they are not within ten seconds.
+func (f *fakeReporter) await(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for f.seen() != want && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := f.seen(); got != want {
+		t.Fatalf("reported %q, want %q", got, want)
+	}
+}
+
+func (f *fakeReporter) seen() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.states, ", ")
+}
+
+// The git host hears that a commit is being deployed once it is checked out, and then how that
+// ended; a failure to tell it lands in the deployment's log and changes nothing else.
+func TestDeploymentsAreReportedToTheGitHost(t *testing.T) {
+	f := newFixture(t)
+	rep := &fakeReporter{}
+	f.e.Reporter = rep
+	r := f.gitApp(docker.AppConfig{BuildPack: "dockerfile"}, nil)
+	f.start()
+	d, err := f.e.Enqueue(r, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "success")
+	rep.await(t, "0123456 pending, 0123456 success")
+
+	rep.mu.Lock()
+	rep.fail, rep.states = true, nil
+	rep.mu.Unlock()
+	d, err = f.e.Enqueue(r, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "success")
+	rep.await(t, "0123456 pending, 0123456 success")
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(f.logs(d), "the result could not be reported") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	logs := f.logs(d)
+	for _, want := range []string{"could not be reported to the git host: GitHub does not accept the token", "the result could not be reported"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("log misses %q:\n%s", want, logs)
+		}
 	}
 }
