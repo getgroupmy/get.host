@@ -7,6 +7,17 @@ A new version is published by adding its section here, above the previous one, a
 Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
 their Changelog page and, where that is switched on, install it themselves.
 
+## [Unreleased]
+
+### Fixed
+
+- Restarting the proxy from a dashboard that is reached through it (its dashboard domain, a tunnel)
+  waits for the proxy to come back. Before, it showed the error page of whatever stood in between.
+  Stopping it that way first warns that the page goes away, and says where to start it again.
+- An error page from a proxy, tunnel or Cloudflare between the browser and GET.host is no longer shown
+  as the error text.
+- A server without nixpacks shows it as not installed, not as failed: it is optional.
+
 ## [0.1.0] - 2026-12-14
 
 The first release.

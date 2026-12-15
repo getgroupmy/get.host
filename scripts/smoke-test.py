@@ -469,6 +469,20 @@ class Run:
         if check("it answers at its address, with the variable it was given", status == 200 and "Name: hello from compose" in body, (status, body[:400])):
             self.up.append(("stack", svc["uuid"], url, "Name: hello from compose"))
 
+    def why_down(self, uuid):
+        """Prints what Docker says about the containers of a resource that did not come back."""
+        code, ids = run([self.docker, "ps", "-aq", "--filter", "label=host.get.resource=" + uuid])
+        if code != 0 or not ids:
+            say("        Docker has no container of it" + ("" if code == 0 else ": " + ids))
+            return
+        for cid in ids.split():
+            fmt = ("{{.Name}} {{.Config.Image}} status={{.State.Status}} exit={{.State.ExitCode}} "
+                   "error={{json .State.Error}} restarts={{.RestartCount}} policy={{.HostConfig.RestartPolicy.Name}} "
+                   "started={{.State.StartedAt}} finished={{.State.FinishedAt}}")
+            say("        " + run([self.docker, "inspect", "--format", fmt, cid])[1])
+            say("        networks: " + run([self.docker, "inspect", "--format", "{{json .NetworkSettings.Networks}}", cid])[1][:400])
+            say("        its log:\n" + tail(run([self.docker, "logs", "--tail", "20", cid])[1], 20))
+
     def docker_restart(self):
         cmd = self.args.restart_docker
         if not cmd:
@@ -510,8 +524,10 @@ class Run:
             check("and still sees the folder GET.host writes its rules to", seen == "yes", seen)
         for name, uuid, url, expect in self.up:
             status, body = self.fetch(url, expect=expect, tries=90, pause=2.0)
-            check("%s answers at its address again, by itself" % name, status == 200 and expect in body, (status, body[:300]))
-            check("  and GET.host shows it as running", self.status(uuid, ("running",)) == "running", self.api.ok("GET", "/api/resources/" + uuid)["status"])
+            back = check("%s answers at its address again, by itself" % name, status == 200 and expect in body, (status, body[:300]))
+            back = check("  and GET.host shows it as running", self.status(uuid, ("running",)) == "running", self.api.ok("GET", "/api/resources/" + uuid)["status"]) and back
+            if not back:
+                self.why_down(uuid)
         if self.db:
             out = ""
             for _ in range(60):
