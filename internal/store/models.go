@@ -522,14 +522,17 @@ type Resource struct {
 	Status        string          `json:"status"`
 	CreatedAt     time.Time       `json:"created_at"`
 	UpdatedAt     time.Time       `json:"updated_at"`
+	// A preview of a pull request names the application it previews and the pull request.
+	ParentID int64 `json:"parent_id"`
+	PRNumber int   `json:"pr_number"`
 }
 
-const resourceCols = `id,uuid,environment_id,server_id,kind,name,description,config,status,created_at,updated_at`
+const resourceCols = `id,uuid,environment_id,server_id,kind,name,description,config,status,created_at,updated_at,parent_id,pr_number`
 
 func scanResource(sc interface{ Scan(...any) error }) (*Resource, error) {
 	r := &Resource{}
 	var cfg string
-	if err := sc.Scan(&r.ID, &r.UUID, &r.EnvironmentID, &r.ServerID, &r.Kind, &r.Name, &r.Description, &cfg, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
+	if err := sc.Scan(&r.ID, &r.UUID, &r.EnvironmentID, &r.ServerID, &r.Kind, &r.Name, &r.Description, &cfg, &r.Status, &r.CreatedAt, &r.UpdatedAt, &r.ParentID, &r.PRNumber); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -547,8 +550,8 @@ func (s *Store) CreateResource(r *Resource) (*Resource, error) {
 		r.Config = json.RawMessage(`{}`)
 	}
 	t := now()
-	_, err := s.DB.Exec(`INSERT INTO resources(uuid,environment_id,server_id,kind,name,description,config,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		r.UUID, r.EnvironmentID, r.ServerID, r.Kind, r.Name, r.Description, string(r.Config), "stopped", t, t)
+	_, err := s.DB.Exec(`INSERT INTO resources(uuid,environment_id,server_id,kind,name,description,config,status,created_at,updated_at,parent_id,pr_number) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.UUID, r.EnvironmentID, r.ServerID, r.Kind, r.Name, r.Description, string(r.Config), "stopped", t, t, r.ParentID, r.PRNumber)
 	if err != nil {
 		return nil, err
 	}
@@ -617,6 +620,16 @@ func (s *Store) ResourcesByServer(serverID int64) ([]Resource, error) {
 
 func (s *Store) AllResources() ([]Resource, error) {
 	return s.queryResources(`SELECT ` + resourceCols + ` FROM resources ORDER BY name`)
+}
+
+// Previews lists the previews of pull requests of an application, by pull request number.
+func (s *Store) Previews(parentID int64) ([]Resource, error) {
+	return s.queryResources(`SELECT `+resourceCols+` FROM resources WHERE parent_id=? ORDER BY pr_number`, parentID)
+}
+
+// PreviewOf finds the preview of one pull request of an application.
+func (s *Store) PreviewOf(parentID int64, pr int) (*Resource, error) {
+	return scanResource(s.DB.QueryRow(`SELECT `+resourceCols+` FROM resources WHERE parent_id=? AND pr_number=?`, parentID, pr))
 }
 
 func (s *Store) DeleteResource(id int64) error {

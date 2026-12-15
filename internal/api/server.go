@@ -42,6 +42,8 @@ type Server struct {
 	SessionKey []byte
 	// Updates finds and installs new releases; nil where this run cannot (tests).
 	Updates *update.Auto
+	// GitHubAPI replaces GitHub's API address (tests).
+	GitHubAPI string
 
 	limiter     loginLimiter
 	setupMu     sync.Mutex
@@ -87,6 +89,8 @@ func (s *Server) Handler() http.Handler {
 	a("GET /api/updates", s.getUpdates)
 	admin("POST /api/updates/check", s.checkUpdates)
 	admin("POST /api/updates/install", s.installUpdate)
+	admin("GET /api/github", s.getGitHub)
+	admin("PUT /api/github", s.putGitHub)
 	admin("POST /api/settings/test-notification", s.testNotification)
 	a("GET /api/audit", s.audit)
 	a("GET /api/overview", s.overview)

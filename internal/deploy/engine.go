@@ -21,6 +21,12 @@ type Notifier interface {
 	Notify(event, title, message string)
 }
 
+// Reporter tells the git host of an application how a deployment of one of its commits goes:
+// state is pending once the commit is known, then success, failure or error (cancelled).
+type Reporter interface {
+	Report(r *store.Resource, d *store.Deployment, sha, state string) error
+}
+
 var (
 	// ErrBusy means a deployment or another operation currently owns the resource.
 	ErrBusy = errors.New("a deployment or another operation is in progress for this resource — wait for it or cancel the deployment")
@@ -50,6 +56,7 @@ type Engine struct {
 	Store    *store.Store
 	DataDir  string // base dir for the local server
 	Notifier Notifier
+	Reporter Reporter // may be nil
 
 	mu     sync.Mutex
 	queue  []int64             // deployment ids waiting for a worker
@@ -730,11 +737,34 @@ func (e *Engine) process(parent context.Context, id int64) {
 	e.Store.FinishDeployment(d.ID, status)
 	e.Store.PruneDeployments(r.ID, keepDeployments)
 	e.refreshStatus(context.Background(), r, before)
+	e.reportEnd(r, d.ID, status)
 	if e.Notifier != nil && status != "cancelled" { // whoever cancelled it knows
 		title := fmt.Sprintf("%s: deployment %s", r.Name, status)
 		e.Notifier.Notify("deployment_"+status, title, fmt.Sprintf("Resource %s (%s), deployment %s", r.Name, r.Kind, d.UUID))
 	}
 	log.Printf("deployment %s of %s: %s", d.UUID, r.Name, status)
+}
+
+// reportEnd tells the git host how a deployment that checked out a commit ended. A rollback built
+// nothing new and is not reported: its commit was reported when it was first deployed.
+func (e *Engine) reportEnd(r *store.Resource, id int64, status string) {
+	if e.Reporter == nil {
+		return
+	}
+	d, err := e.Store.DeploymentByID(id)
+	if err != nil || d.CommitSHA == "" || d.RollbackOf != "" {
+		return
+	}
+	state := map[string]string{"success": "success", "failed": "failure"}[status]
+	if state == "" {
+		state = "error"
+	}
+	// tracked, so that a shutdown waits for it instead of closing the database under it
+	e.background(func(context.Context) {
+		if err := e.Reporter.Report(r, d, d.CommitSHA, state); err != nil {
+			e.Store.AppendDeploymentLog(d.ID, "[gethost] the result could not be reported to the git host: "+err.Error()+"\n")
+		}
+	})
 }
 
 func (e *Engine) execute(ctx context.Context, r *store.Resource, d *store.Deployment, lw *logWriter) error {

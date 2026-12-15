@@ -77,6 +77,9 @@ type AppConfig struct {
 	KeepImages     int      `json:"keep_images"`
 	// Rollout: "" (automatic), "rolling" (start new, then stop old) or "stop-first".
 	Rollout string `json:"rollout"`
+	// Previews: each pull request from a branch of the repository is deployed as an application of
+	// its own, with an address of its own, and removed when the pull request is closed.
+	Previews bool `json:"previews"`
 }
 
 func (c *AppConfig) Normalize() {
@@ -214,6 +217,9 @@ func (c *AppConfig) Validate() error {
 		if strings.ContainsAny(cmd, "\r\n\x00") || len(cmd) > 2000 {
 			return fmt.Errorf("install, build and start commands must be a single line (join steps with &&)")
 		}
+	}
+	if c.Previews && (c.Source != "git" || c.BuildPack == "compose") {
+		return fmt.Errorf("previews of pull requests are made of applications built from a git repository, and not of compose projects")
 	}
 	if c.BuildPack == "compose" && c.ComposeService != "" && !reSvcName.MatchString(c.ComposeService) {
 		return fmt.Errorf("invalid compose service name")

@@ -109,6 +109,11 @@ var migrations = []string{
 	`CREATE INDEX backups_resource ON backups(resource_id, id DESC)`,
 	// How far the rollout of an application got (see Deployment.Phase).
 	`ALTER TABLE deployments ADD COLUMN phase TEXT NOT NULL DEFAULT ''`,
+	// A preview deployment of a pull request is an application of its own, kept with the
+	// application it previews (parent_id) and the number of its pull request.
+	`ALTER TABLE resources ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE resources ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0`,
+	`CREATE UNIQUE INDEX resources_preview ON resources(parent_id, pr_number) WHERE parent_id <> 0`,
 }
 
 func (s *Store) migrate() error {

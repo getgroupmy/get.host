@@ -102,8 +102,9 @@ func firstHeader(r *http.Request, names ...string) string {
 	return ""
 }
 
-// githubWebhook takes push events from GitHub and from the hosts that speak its webhook format
-// (Gitea, Forgejo, Gogs). They sign the body with HMAC-SHA256 under the application's secret.
+// githubWebhook takes push and pull request events from GitHub and from the hosts that speak its
+// webhook format (Gitea, Forgejo, Gogs). They sign the body with HMAC-SHA256 under the
+// application's secret.
 func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) {
 	res, c, body := s.webhookApp(w, r)
 	if res == nil {
@@ -117,15 +118,6 @@ func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "invalid signature: use this application's webhook secret as the secret of the webhook")
 		return
 	}
-	switch firstHeader(r, "X-GitHub-Event", "X-Gitea-Event", "X-Forgejo-Event", "X-Gogs-Event") {
-	case "ping":
-		message(w, 200, "pong")
-		return
-	case "push":
-	default:
-		message(w, 200, "ignored: only push events start a deployment")
-		return
-	}
 	// GitHub can send the JSON document as a form field
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
 		form, err := url.ParseQuery(string(body))
@@ -134,6 +126,18 @@ func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body = []byte(form.Get("payload"))
+	}
+	switch firstHeader(r, "X-GitHub-Event", "X-Gitea-Event", "X-Forgejo-Event", "X-Gogs-Event") {
+	case "ping":
+		message(w, 200, "pong")
+		return
+	case "pull_request":
+		s.pullRequest(w, res, c, body)
+		return
+	case "push":
+	default:
+		message(w, 200, "ignored: only push and pull request events start a deployment")
+		return
 	}
 	var p struct {
 		Ref     string `json:"ref"`

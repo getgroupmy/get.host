@@ -7,6 +7,16 @@ A new version is published by adding its section here, above the previous one, a
 Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
 their Changelog page and, where that is switched on, install it themselves.
 
+## [Unreleased]
+
+### Added
+
+- Previews of pull requests: a pull request from a branch of an application's repository is deployed at
+  an address of its own, deployed again with each commit, and removed when it closes. Pull requests from
+  forks are never built.
+- Deployments are shown on their commits and pull requests on GitHub, once an administrator stores a
+  GitHub token in Settings.
+
 ## [0.1.1] - 2026-12-15
 
 ### Fixed

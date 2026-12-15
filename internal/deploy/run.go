@@ -434,6 +434,11 @@ func (r *run) checkout(ctx context.Context, cfg *docker.AppConfig, dir, commit s
 	sha, msg, _ := strings.Cut(info, "\n")
 	r.e.Store.SetDeploymentCommit(r.d.ID, sha, msg)
 	r.log.Logf("Commit %s: %s", sha, msg)
+	if r.e.Reporter != nil && r.d.RollbackOf == "" {
+		if err := r.e.Reporter.Report(r.r, r.d, sha, "pending"); err != nil {
+			r.log.Logf("The deployment could not be reported to the git host: %v", err)
+		}
+	}
 	return sha, nil
 }
 

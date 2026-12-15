@@ -34,6 +34,12 @@ type resourceView struct {
 	PublicURL       string            `json:"public_url,omitempty"`
 	Webhooks        map[string]string `json:"webhooks,omitempty"`
 	ContainerName   string            `json:"container_name"`
+	// a preview: the application it previews and its pull request
+	ParentUUID string `json:"parent_uuid,omitempty"`
+	ParentName string `json:"parent_name,omitempty"`
+	PRURL      string `json:"pr_url,omitempty"`
+	// an application with previews (detail only)
+	Previews []previewSummary `json:"previews,omitempty"`
 }
 
 type deploymentView struct {
@@ -143,6 +149,14 @@ func (vw *viewer) view(res *store.Resource, detail bool) resourceView {
 			}
 		} else {
 			c.WebhookSecret = ""
+		}
+		if res.ParentID != 0 {
+			if p, err := vw.s.Store.ResourceByID(res.ParentID); err == nil {
+				v.ParentUUID, v.ParentName = p.UUID, p.Name
+			}
+			v.PRURL = pullRequestURL(c.GitURL, res.PRNumber)
+		} else if detail {
+			v.Previews = vw.s.previewSummaries(res, c)
 		}
 		c.GitURL = docker.MaskGitURL(c.GitURL)
 		v.Config, _ = json.Marshal(c)
@@ -316,6 +330,10 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 			}
 		}
 		if err := c.Validate(); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := s.checkPreviews(res, c); err != nil {
 			fail(w, err)
 			return
 		}
@@ -521,6 +539,10 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 				fail(w, err)
 				return
 			}
+			if err := s.checkPreviews(res, c); err != nil {
+				fail(w, err)
+				return
+			}
 			config, domains = c, c.Domains
 		case store.KindDatabase:
 			old, err := docker.ParseDB(res.Config)
@@ -613,7 +635,21 @@ func (s *Server) deleteResource(w http.ResponseWriter, r *http.Request, u *store
 	q := r.URL.Query()
 	volumes, force := q.Get("volumes") == "1", q.Get("force") == "1"
 	// once begun, a deletion runs to its end, whatever happens to the browser tab
-	err := s.Engine.Delete(context.WithoutCancel(r.Context()), res, volumes, force)
+	ctx := context.WithoutCancel(r.Context())
+	// the previews of an application go first, with their data: they are copies of it
+	previews, err := s.Store.Previews(res.ID)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for i := range previews {
+		if err := s.Engine.Delete(ctx, &previews[i], true, force); err != nil {
+			fail(w, fmt.Errorf("the preview %s could not be removed: %w", previews[i].Name, err))
+			return
+		}
+		s.Store.Audit(u.Email, "delete preview", previews[i].Name)
+	}
+	err = s.Engine.Delete(ctx, res, volumes, force)
 	var cleanup *deploy.CleanupError
 	switch {
 	case errors.As(err, &cleanup):
