@@ -276,11 +276,20 @@ func TestOwnersOfWhatExistedBefore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// back to the database of a version without owners
+	// back to the database of a version without owners (and what came after them)
+	before := -1
+	for i, m := range migrations {
+		if strings.Contains(m, "projects ADD COLUMN owner_id") {
+			before = i
+		}
+	}
 	for _, q := range []string{
 		`ALTER TABLE projects DROP COLUMN owner_id`,
 		`ALTER TABLE keys DROP COLUMN owner_id`,
-		fmt.Sprintf(`DELETE FROM schema_version WHERE v > %d`, len(migrations)-4),
+		`ALTER TABLE users DROP COLUMN verified`,
+		`ALTER TABLE users DROP COLUMN suspended`,
+		`DROP TABLE email_tokens`,
+		fmt.Sprintf(`DELETE FROM schema_version WHERE v > %d`, before),
 	} {
 		if _, err := s.DB.Exec(q); err != nil {
 			t.Fatal(err)
@@ -300,5 +309,68 @@ func TestOwnersOfWhatExistedBefore(t *testing.T) {
 	}
 	if n, keys, _ := s.Owned(admin.ID); n != 1 || keys != 1 {
 		t.Errorf("the administrator owns %d projects and %d keys", n, keys)
+	}
+}
+
+// Someone who signs up is a member whose address is not confirmed yet; the link sent to confirm it
+// works once, and not after it runs out. Sign-ups never confirmed go after a week.
+func TestSignedUpAccountsAndEmailTokens(t *testing.T) {
+	s := open(t)
+	u, err := s.CreateSignedUpUser("new@example.com", "hash")
+	if err != nil || u.IsAdmin || u.Verified || u.Suspended {
+		t.Fatalf("a signed-up account: %+v %v", u, err)
+	}
+	if _, err := s.CreateSignedUpUser("new@example.com", "hash"); err == nil {
+		t.Error("the same address signed up twice")
+	}
+	if err := s.CreateEmailToken(u.ID, "verify", "old", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	s.CreateEmailToken(u.ID, "verify", "new", time.Hour)
+	if _, err := s.UseEmailToken("verify", "old"); err == nil {
+		t.Error("a token sent before the newest one still works")
+	}
+	if _, err := s.UseEmailToken("reset", "new"); err == nil {
+		t.Error("a token works for another purpose")
+	}
+	if id, err := s.UseEmailToken("verify", "new"); err != nil || id != u.ID {
+		t.Errorf("the token: %d %v", id, err)
+	}
+	if _, err := s.UseEmailToken("verify", "new"); err == nil {
+		t.Error("a token works twice")
+	}
+	s.CreateEmailToken(u.ID, "verify", "expired", -time.Second)
+	if _, err := s.UseEmailToken("verify", "expired"); err == nil {
+		t.Error("an expired token works")
+	}
+	s.SetVerified(u.ID)
+	if got, _ := s.UserByID(u.ID); !got.Verified {
+		t.Error("not confirmed")
+	}
+
+	// suspending ends the account's sessions
+	s.CreateSession("sess", u.ID, time.Hour)
+	s.SetSuspended(u.ID, true)
+	if got, _ := s.UserByID(u.ID); !got.Suspended {
+		t.Error("not suspended")
+	}
+	if _, err := s.SessionUser("sess"); err == nil {
+		t.Error("a suspended account's session still works")
+	}
+
+	// a week later, unconfirmed sign-ups that own nothing are gone
+	stale, _ := s.CreateSignedUpUser("stale@example.com", "hash")
+	owner, _ := s.CreateSignedUpUser("owner@example.com", "hash")
+	s.CreateProject(owner.ID, "p", "")
+	s.DB.Exec(`UPDATE users SET created_at=? WHERE id IN (?,?)`, time.Now().Add(-8*24*time.Hour), stale.ID, owner.ID)
+	s.Prune()
+	if _, err := s.UserByID(stale.ID); err == nil {
+		t.Error("a stale sign-up was kept")
+	}
+	if _, err := s.UserByID(owner.ID); err != nil {
+		t.Error("an account that owns a project was removed")
+	}
+	if _, err := s.UserByID(u.ID); err != nil {
+		t.Error("a confirmed account was removed")
 	}
 }

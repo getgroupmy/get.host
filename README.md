@@ -348,6 +348,35 @@ that it stays inside its containers:
 What is not confined yet: containers and builds can open connections to anything the server can reach,
 your local network included, and one-click services have no memory limit.
 
+### Sign-up
+
+With *Settings → Members and sign-up → Sign-up: Open*, anyone can make an account, like on a hosting
+service: signed-out visitors see a landing page with **Get started** instead of the sign-in form. It is
+off by default, and opening it needs three settings first:
+
+- **A mail server** (*Email*): any SMTP service — Resend (`smtp.resend.com`, port 465, user `resend`, an
+  API key as the password), Postmark, Amazon SES, Mailgun. GET.host sends one email: the link that
+  confirms a new account's address. The connection is encrypted (465, or 587 with STARTTLS).
+- **A dashboard domain**: the links in the emails always point at it, never at the name a request came
+  in under, which a stranger could choose.
+- **A wildcard domain**: members' apps get their addresses under it.
+
+Then:
+
+- A new account is a member. It signs in once its address is confirmed; signing in before that sends a
+  new link. Accounts never confirmed are removed after a week.
+- **Cloudflare Turnstile** (optional, recommended): with a site key and secret key from
+  dash.cloudflare.com → Turnstile, the sign-up form asks Cloudflare whether a person is filling it in.
+- Each address may sign up five times an hour; each member may have as many apps, databases and services
+  as *Resources per member* says (5 unless changed; previews do not count).
+- In *Settings → Users*, **Suspend** signs an account out, keeps it out (API tokens included) and stops
+  its apps; **Let in again** undoes it.
+- Signing up with an address that has an account answers the same as a new one, so the form tells nobody
+  who has an account.
+
+Open sign-up runs strangers' code on your server. Do it on a server that has nothing else on its network,
+not on a machine at home or in an office (see [Security notes](#security-notes)).
+
 ## Domains and addresses
 
 - Write a domain as `app.example.com` or `https://app.example.com` for HTTPS with a Let's Encrypt

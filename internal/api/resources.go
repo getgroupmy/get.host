@@ -424,6 +424,10 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		fail(w, err)
 		return
 	}
+	if err := s.underQuota(u); err != nil {
+		fail(w, err)
+		return
+	}
 	if err := s.checkDomains(u, domains, sv.ID, 0); err != nil {
 		fail(w, err)
 		return

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -23,6 +24,9 @@ const sessionTTL = 14 * 24 * time.Hour
 func (s *Server) authState(w http.ResponseWriter, r *http.Request) {
 	u, _, err := s.currentUser(r)
 	out := map[string]any{"needs_setup": s.Store.CountUsers() == 0, "version": s.Version}
+	for k, v := range s.signupState() {
+		out[k] = v
+	}
 	if err == nil {
 		out["user"] = u
 		out["instance_name"] = s.Store.Setting("instance_name", "")
@@ -266,6 +270,25 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !checkPassword(u, c.Password) {
 		s.limiter.fail(key)
 		writeErr(w, 401, "invalid email or password")
+		return
+	}
+	if u.Suspended {
+		writeErr(w, 403, "this account is suspended")
+		return
+	}
+	if !u.Verified {
+		// the link may be lost or out of date: a new one, a few times an hour at most
+		msg := "confirm your email address first: we sent you a new link"
+		if k := "verify " + u.Email; s.signups.blocked(k) {
+			msg = "confirm your email address first, with the link we sent you"
+		} else {
+			s.signups.fail(k)
+			if err := s.sendVerification(r.Context(), u); err != nil {
+				log.Printf("login: confirmation email: %v", err)
+				msg = "confirm your email address first, with the link we sent you"
+			}
+		}
+		writeErr(w, 403, msg)
 		return
 	}
 	sessionKey, err := s.startSession(w, r, u)

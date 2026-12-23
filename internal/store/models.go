@@ -15,6 +15,16 @@ type User struct {
 	PasswordHash string    `json:"-"`
 	IsAdmin      bool      `json:"is_admin"`
 	CreatedAt    time.Time `json:"created_at"`
+	// Verified: the account's email address is confirmed (always, for accounts an administrator made).
+	Verified bool `json:"verified"`
+	// Suspended: an administrator has shut the account out.
+	Suspended bool `json:"suspended"`
+}
+
+const userCols = `id,email,password_hash,is_admin,created_at,verified,suspended`
+
+func scanUserRow(sc interface{ Scan(...any) error }, u *User) error {
+	return sc.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt, &u.Verified, &u.Suspended)
 }
 
 func (s *Store) CountUsers() int {
@@ -37,7 +47,7 @@ func (s *Store) CreateUser(email, hash string, admin bool) (*User, error) {
 
 func (s *Store) scanUser(row *sql.Row) (*User, error) {
 	u := &User{}
-	if err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt); err != nil {
+	if err := scanUserRow(row, u); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -47,15 +57,15 @@ func (s *Store) scanUser(row *sql.Row) (*User, error) {
 }
 
 func (s *Store) UserByID(id int64) (*User, error) {
-	return s.scanUser(s.DB.QueryRow(`SELECT id,email,password_hash,is_admin,created_at FROM users WHERE id=?`, id))
+	return s.scanUser(s.DB.QueryRow(`SELECT `+userCols+` FROM users WHERE id=?`, id))
 }
 
 func (s *Store) UserByEmail(email string) (*User, error) {
-	return s.scanUser(s.DB.QueryRow(`SELECT id,email,password_hash,is_admin,created_at FROM users WHERE email=?`, email))
+	return s.scanUser(s.DB.QueryRow(`SELECT `+userCols+` FROM users WHERE email=?`, email))
 }
 
 func (s *Store) Users() ([]User, error) {
-	rows, err := s.DB.Query(`SELECT id,email,password_hash,is_admin,created_at FROM users ORDER BY id`)
+	rows, err := s.DB.Query(`SELECT ` + userCols + ` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -63,12 +73,67 @@ func (s *Store) Users() ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt); err != nil {
+		if err := scanUserRow(rows, &u); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// CreateSignedUpUser makes the account of someone who signed up: a member, not yet confirmed.
+func (s *Store) CreateSignedUpUser(email, hash string) (*User, error) {
+	res, err := s.DB.Exec(`INSERT INTO users(email,password_hash,is_admin,created_at,verified) VALUES(?,?,0,?,0)`, email, hash, now())
+	if err != nil {
+		if isUnique(err) {
+			return nil, errors.New("a user with that email already exists")
+		}
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.UserByID(id)
+}
+
+func (s *Store) SetVerified(id int64) error {
+	_, err := s.DB.Exec(`UPDATE users SET verified=1 WHERE id=?`, id)
+	return err
+}
+
+// SetSuspended shuts an account out, or lets it in again. Shutting it out ends its sessions.
+func (s *Store) SetSuspended(id int64, suspended bool) error {
+	if _, err := s.DB.Exec(`UPDATE users SET suspended=? WHERE id=?`, suspended, id); err != nil {
+		return err
+	}
+	if suspended {
+		_, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+		return err
+	}
+	return nil
+}
+
+// CreateEmailToken stores a one-time token for a link sent to an account's address. Only its hash
+// is kept; tokens of the same purpose sent before stop working.
+func (s *Store) CreateEmailToken(userID int64, purpose, tokenHash string, ttl time.Duration) error {
+	if _, err := s.DB.Exec(`DELETE FROM email_tokens WHERE user_id=? AND purpose=?`, userID, purpose); err != nil {
+		return err
+	}
+	_, err := s.DB.Exec(`INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)`, tokenHash, userID, purpose, now().Add(ttl))
+	return err
+}
+
+// UseEmailToken returns the account a token was sent to, once: the token is gone afterwards.
+func (s *Store) UseEmailToken(purpose, tokenHash string) (int64, error) {
+	var uid int64
+	var exp time.Time
+	err := s.DB.QueryRow(`SELECT user_id, expires_at FROM email_tokens WHERE token_hash=? AND purpose=?`, tokenHash, purpose).Scan(&uid, &exp)
+	if err != nil {
+		return 0, ErrNotFound
+	}
+	s.DB.Exec(`DELETE FROM email_tokens WHERE token_hash=?`, tokenHash)
+	if now().After(exp) {
+		return 0, ErrNotFound
+	}
+	return uid, nil
 }
 
 func (s *Store) DeleteUser(id int64) error {

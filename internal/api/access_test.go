@@ -206,7 +206,7 @@ func TestMembersDeployOnlyToThisMachine(t *testing.T) {
 func TestWhatMembersMayDeploy(t *testing.T) {
 	h := newHarness(t)
 	admin := h.signedIn(true)
-	admin.do("PUT", "/api/settings", map[string]string{"wildcard_domain": "apps.example.com", SettingMemberMemory: "1g", SettingMemberCPU: "2"}).want(200)
+	admin.do("PUT", "/api/settings", map[string]string{"wildcard_domain": "apps.example.com", SettingMemberMemory: "1g", SettingMemberCPU: "2", SettingMaxResources: "100"}).want(200)
 	member := h.signedIn(false)
 	env := member.do("POST", "/api/projects", map[string]string{"name": "mine"}).want(201).object()["environments"].([]any)[0].(map[string]any)["uuid"].(string)
 	create := func(who *client, kind string, cfg map[string]any, extra ...string) reply {

@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -66,6 +67,9 @@ var settingDefaults = map[string]string{
 	"notify_resource_down": "1", "notify_server_unreachable": "1", "notify_update": "1",
 	update.SettingMode: update.DefaultMode, update.SettingHour: strconv.Itoa(update.DefaultHour),
 	SettingMemberMemory: defaultMemberMemory, SettingMemberCPU: defaultMemberCPU,
+	SettingSignup: "off", SettingMaxResources: defaultMaxResources,
+	"smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_password": "", "smtp_from": "",
+	"turnstile_site_key": "", "turnstile_secret": "",
 }
 
 func (s *Server) settingsView(u *store.User) map[string]string {
@@ -78,9 +82,17 @@ func (s *Server) settingsView(u *store.User) map[string]string {
 			out[k] = def
 		}
 	}
+	for k := range secretSettings {
+		if out[k] != "" {
+			out[k] = secretMask // written, never read back
+		}
+	}
 	if !u.IsAdmin {
-		// the webhook address is a credential: whoever knows it can post to that channel
-		out["notify_webhook_url"] = ""
+		// the webhook address is a credential: whoever knows it can post to that channel; the mail
+		// server and Turnstile are nobody else's business either
+		for k := range memberHidden {
+			out[k] = ""
+		}
 	}
 	// read-only: the address of this machine on its network, for the wildcard domain hint
 	out["lan_ip"] = ""
@@ -169,6 +181,37 @@ func (s *Server) cleanSetting(k, v string) (string, error) {
 		if n, err := strconv.ParseFloat(v, 64); err != nil || n <= 0 || n > 1024 {
 			return "", errors.New("the CPU limit for members is a number of CPUs such as 0.5 or 2")
 		}
+	case SettingSignup:
+		if v != "off" && v != "open" {
+			return "", errors.New("sign-up is off or open")
+		}
+	case SettingMaxResources:
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1000 {
+			return "", errors.New("the number of resources per member is a number from 0 to 1000")
+		}
+		v = strconv.Itoa(n)
+	case "smtp_host":
+		if v != "" && !reHostname.MatchString(v) {
+			return "", errors.New("the mail server is a host name such as smtp.resend.com")
+		}
+	case "smtp_port":
+		if v == "" {
+			return "587", nil
+		}
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 65535 {
+			return "", errors.New("the mail server's port is a number such as 465 or 587")
+		}
+	case "smtp_user", "smtp_password", "turnstile_site_key", "turnstile_secret":
+		if len(v) > 500 || strings.ContainsAny(v, "\r\n\x00") {
+			return "", errors.New(k + " is too long or has line breaks")
+		}
+	case "smtp_from":
+		if v != "" {
+			if a, err := mail.ParseAddress(v); err != nil || strings.ContainsAny(v, "\r\n") || !validEmail(a.Address) {
+				return "", errors.New("the sender of emails is an address, such as GET.host <noreply@example.com>")
+			}
+		}
 	case "notify_webhook_url":
 		if v != "" {
 			if err := notify.ValidURL(v); err != nil {
@@ -198,12 +241,27 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, u *store.Us
 			writeErr(w, 400, "unknown setting "+k)
 			return
 		}
+		if secretSettings[k] && v == secretMask {
+			continue // shown masked, sent back unchanged
+		}
 		v, err := s.cleanSetting(k, strings.TrimSpace(v))
 		if err != nil {
 			fail(w, err)
 			return
 		}
 		clean[k] = v
+	}
+	after := func(k string) string {
+		if v, changed := clean[k]; changed {
+			return v
+		}
+		return s.Store.Setting(k, settingDefaults[k])
+	}
+	if after(SettingSignup) == "open" {
+		if problem := s.signupProblem(after); problem != "" {
+			writeErr(w, 400, problem)
+			return
+		}
 	}
 	port := func(k string) string {
 		if v, changed := clean[k]; changed {

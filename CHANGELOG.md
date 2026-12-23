@@ -20,6 +20,11 @@ their Changelog page and, where that is switched on, install it themselves.
   `host.docker.internal`, no compose files of their own; repositories from GitHub, GitLab, Bitbucket or
   Codeberg and images from registries on the internet; addresses under the wildcard domain; memory and
   CPUs within limits an administrator sets in Settings, and at most 512 processes.
+- Open sign-up, off by default: signed-out visitors see a landing page and can make an account, which
+  works once its address is confirmed through a link GET.host emails (any SMTP service). Cloudflare
+  Turnstile keeps scripts out, each address may sign up a few times an hour, and each member may have a
+  set number of resources. Administrators can suspend an account: signed out, kept out, its apps
+  stopped.
 
 ## [0.2.0] - 2026-12-15
 

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/getgroupmy/get.host/internal/deploy"
 	"github.com/getgroupmy/get.host/internal/docker"
+	"github.com/getgroupmy/get.host/internal/mail"
 	"github.com/getgroupmy/get.host/internal/store"
 	"github.com/getgroupmy/get.host/internal/update"
 )
@@ -44,8 +46,13 @@ type Server struct {
 	Updates *update.Auto
 	// GitHubAPI replaces GitHub's API address (tests).
 	GitHubAPI string
+	// SendMail replaces sending email through the SMTP server of the settings (tests).
+	SendMail func(context.Context, mail.Config, mail.Message) error
+	// VerifyHuman replaces asking Cloudflare Turnstile about a sign-up (tests).
+	VerifyHuman func(ctx context.Context, secret, token, ip string) (bool, error)
 
 	limiter     loginLimiter
+	signups     rateLimiter // sign-ups and confirmation emails per address (see signup.go)
 	setupMu     sync.Mutex
 	madeUpKey   sync.Once
 	fallbackKey []byte
@@ -62,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/auth/setup", ownPage(s.setup))
 	m.HandleFunc("POST /api/auth/login", ownPage(s.login))
 	m.HandleFunc("POST /api/auth/logout", ownPage(s.logout))
+	m.HandleFunc("POST /api/auth/signup", ownPage(s.signup))
+	m.HandleFunc("POST /api/auth/verify", ownPage(s.verify))
 
 	// webhooks (authenticated by per-app secret)
 	m.HandleFunc("POST /webhooks/github/{uuid}", s.githubWebhook)
@@ -80,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/users", s.listUsers)
 	admin("POST /api/users", s.createUser)
 	admin("DELETE /api/users/{id}", s.deleteUser)
+	admin("PUT /api/users/{id}/suspended", s.setSuspended)
 	a("GET /api/tokens", s.listTokens)
 	a("POST /api/tokens", s.createToken)
 	a("DELETE /api/tokens/{id}", s.deleteToken)
@@ -182,7 +192,9 @@ func securityHeaders(h http.Handler) http.Handler {
 			// browsers honour it only there; anywhere else they ignore it and say so in the console
 			w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		}
+		// Cloudflare Turnstile (the sign-up form's check against scripts) is a script and a frame of its own
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "+
+			"script-src 'self' "+turnstileOrigin+"; frame-src "+turnstileOrigin+"; "+
 			"connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		h.ServeHTTP(w, r)
 	})
@@ -267,6 +279,11 @@ func (s *Server) auth(h func(http.ResponseWriter, *http.Request, *store.User), a
 					"(the dashboard sends it in the " + dashboardHeader + " header) — scripts use an API token"
 			}
 			writeErr(w, 401, msg)
+			return
+		}
+		if u.Suspended || !u.Verified {
+			// an API token outlives the sessions that suspending ends; a token needs a session to be made
+			writeErr(w, 401, "this account is suspended")
 			return
 		}
 		if adminOnly && !u.IsAdmin {

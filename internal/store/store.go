@@ -120,6 +120,13 @@ var migrations = []string{
 	`UPDATE projects SET owner_id = COALESCE((SELECT MIN(id) FROM users WHERE is_admin = 1), 0)`,
 	`ALTER TABLE keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0`,
 	`UPDATE keys SET owner_id = COALESCE((SELECT MIN(id) FROM users WHERE is_admin = 1), 0)`,
+	// Accounts that signed themselves up confirm their email address first; an administrator can
+	// suspend an account. Accounts from before were made by an administrator: confirmed.
+	`ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 1`,
+	`ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0`,
+	// one-time links sent by email (confirming an address), stored hashed
+	`CREATE TABLE email_tokens (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		purpose TEXT NOT NULL, expires_at TIMESTAMP NOT NULL)`,
 }
 
 func (s *Store) migrate() error {
@@ -211,6 +218,10 @@ func (s *Store) Audit(email, action, target string) {
 // Prune removes expired sessions and keeps the audit log bounded.
 func (s *Store) Prune() {
 	s.DB.Exec(`DELETE FROM sessions WHERE expires_at < ?`, now())
+	s.DB.Exec(`DELETE FROM email_tokens WHERE expires_at < ?`, now())
+	// sign-ups never confirmed within a week; they cannot own anything
+	s.DB.Exec(`DELETE FROM users WHERE verified = 0 AND created_at < ?
+		AND id NOT IN (SELECT owner_id FROM projects) AND id NOT IN (SELECT owner_id FROM keys)`, now().Add(-7*24*time.Hour))
 	s.DB.Exec(`DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - 5000`)
 }
 

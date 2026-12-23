@@ -216,3 +216,30 @@ pre.log .ok { color: #86efac; }
 .md ul { margin: 6px 0; padding-left: 20px; }
 .md li + li { margin-top: 4px; }
 .md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+
+/* signed-out pages: landing page, sign-up */
+.auth .brand { text-decoration: none; }
+.auth-alt { text-align: center; margin-top: 16px; color: var(--muted); }
+.turnstile { margin: 4px 0 14px; min-height: 0; }
+.sent h2 { text-align: center; margin: 8px 0 10px; }
+.sent p { text-align: center; }
+.landing { max-width: 1080px; margin: 0 auto; padding: 0 20px 40px; }
+.landing-top { display: flex; align-items: center; justify-content: space-between; padding: 18px 0; }
+.landing-top .brand { padding: 0; text-decoration: none; }
+.landing-top nav { display: flex; align-items: center; gap: 16px; }
+.hero { text-align: center; padding: 56px 0 44px; }
+.hero h1 { font-size: clamp(28px, 5vw, 44px); line-height: 1.15; letter-spacing: -.02em; margin: 0 auto 16px; max-width: 760px; }
+.hero .lead { font-size: 17px; color: var(--muted); max-width: 640px; margin: 0 auto 26px; line-height: 1.55; }
+.btn.big { padding: 10px 20px; font-size: 15px; }
+.features { margin-bottom: 44px; }
+.features .tile:hover { border-color: var(--border); }
+.feature-icon { display: inline-flex; color: var(--accent); }
+.feature-icon svg { width: 18px; height: 18px; }
+.steps { max-width: 640px; margin: 0 auto 44px; }
+.steps h2 { text-align: center; }
+.steps ol { line-height: 1.9; padding-left: 22px; }
+.landing-foot { text-align: center; padding-top: 20px; border-top: 1px solid var(--border); }
+@media (max-width: 520px) {
+  .landing-top nav a:not(.btn) { display: none; }
+  .hero { padding: 32px 0 28px; }
+}
