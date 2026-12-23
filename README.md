@@ -345,8 +345,24 @@ that it stays inside its containers:
 | Addresses | One name under the wildcard domain (`my-app.apps.example.com`), not starting with `pr-` (the previews' names). An address another account has is "already taken", without saying whose. |
 | Limits | Memory and CPUs per container at most what *Settings → Members* says (512m and 1 CPU unless changed), which is also what a container gets when nothing is asked for; at most 512 processes. |
 
-What is not confined yet: containers and builds can open connections to anything the server can reach,
-your local network included, and one-click services have no memory limit.
+**Your network.** Docker lets every container open connections to anything the server can reach: your
+local network, a VPN such as Tailscale, the server itself, the metadata service of a cloud server. On
+Linux, keep members' containers out of all that with the firewall rules GET.host comes with — once, as
+root, after installing:
+
+```bash
+sudo scripts/member-firewall.sh install
+```
+
+It applies the rules now, after every boot and whenever Docker starts (`status` shows them, `remove` takes
+them away). Members' containers can then answer requests and reach the internet, and nothing private:
+no address in 10/8, 172.16/12, 192.168/16, 100.64/10 or 169.254/16, nor the server's own addresses.
+Administrators' containers are not affected. GET.host names the host interfaces of members' networks
+`ghm<id>` and `ghmi<id>`, which is how the rules recognise them. On macOS Docker runs inside a virtual
+machine that such rules do not reach: open sign-up on a Linux server instead.
+
+Still open: builds of members' code run with the network of the server, and one-click services have no
+memory limit.
 
 ### Sign-up
 
@@ -374,8 +390,9 @@ Then:
 - Signing up with an address that has an account answers the same as a new one, so the form tells nobody
   who has an account.
 
-Open sign-up runs strangers' code on your server. Do it on a server that has nothing else on its network,
-not on a machine at home or in an office (see [Security notes](#security-notes)).
+Open sign-up runs strangers' code on your server. Do it on a Linux server with the firewall rules above,
+that has nothing else on its network — not on a machine at home or in an office (see
+[Security notes](#security-notes)).
 
 ## Domains and addresses
 
@@ -554,7 +571,8 @@ dashboard shows the released sections only.
   they deploy is kept inside its containers and away from other accounts' (see [Members](#members)).
   Administrators manage servers, accounts and settings, and their own resources may use host ports,
   host folders and compose files, which give root-level access to the server. A member's containers can
-  still connect to your local network: until that is closed off, give accounts only to people you trust.
+  connect to your local network unless the firewall rules are installed (Linux only, see
+  [Members](#members)); without them, give accounts only to people you trust.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. A session is a cookie plus a key that
   only the dashboard page holds and sends in a header: a request that brings the cookie alone — from another
   site, or from an application that is served under the same host name — is refused. Signing in and the

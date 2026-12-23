@@ -25,6 +25,9 @@ their Changelog page and, where that is switched on, install it themselves.
   Turnstile keeps scripts out, each address may sign up a few times an hour, and each member may have a
   set number of resources. Administrators can suspend an account: signed out, kept out, its apps
   stopped.
+- `scripts/member-firewall.sh install` (Linux): firewall rules that keep members' containers off the
+  local network, VPNs, cloud metadata and the server itself, applied at every boot and Docker start.
+  Members' networks now have host interfaces named `ghm<id>` and `ghmi<id>`.
 
 ## [0.2.0] - 2026-12-15
 

@@ -111,6 +111,21 @@ func MemberNetworks(owner int64) Networks {
 	return Networks{fmt.Sprintf("gethost-m%d", owner), fmt.Sprintf("%s%d", MemberIngressPrefix, owner)}
 }
 
+// MemberBridgePrefix starts the name of the host's network interface of every member network
+// (ghm<id>, ghmi<id>), so a firewall can tell members' traffic apart (scripts/member-firewall.sh).
+const MemberBridgePrefix = "ghm"
+
+// bridgeName is the host's interface of a member network, or "" for any other network.
+func bridgeName(network string) string {
+	if rest, ok := strings.CutPrefix(network, MemberIngressPrefix); ok {
+		return MemberBridgePrefix + "i" + rest
+	}
+	if rest, ok := strings.CutPrefix(network, "gethost-m"); ok {
+		return MemberBridgePrefix + rest
+	}
+	return ""
+}
+
 func (n Networks) orDefault() Networks {
 	if n.Shared == "" || n.Ingress == "" {
 		return DefaultNetworks
@@ -121,7 +136,11 @@ func (n Networks) orDefault() Networks {
 // ensureNetwork creates a bridge network if it is missing. Losing the race against another
 // deployment that creates it at the same moment is fine as long as the network exists afterwards.
 func ensureNetwork(name string) string {
-	return fmt.Sprintf(`{ docker network inspect %[1]s >/dev/null 2>&1 || e=$(docker network create %[1]s 2>&1 >/dev/null) || docker network inspect %[1]s >/dev/null 2>&1 || { echo "$e" >&2; false; }; }`, name)
+	create := name
+	if b := bridgeName(name); b != "" {
+		create = "-o com.docker.network.bridge.name=" + b + " " + name
+	}
+	return fmt.Sprintf(`{ docker network inspect %[1]s >/dev/null 2>&1 || e=$(docker network create %[2]s 2>&1 >/dev/null) || docker network inspect %[1]s >/dev/null 2>&1 || { echo "$e" >&2; false; }; }`, name, create)
 }
 
 // EnsureNetworks creates the shared network and the ingress network if missing, and the networks n

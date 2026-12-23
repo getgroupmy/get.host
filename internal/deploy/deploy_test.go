@@ -1872,7 +1872,7 @@ func TestMembersResourcesGetTheirOwnNetworks(t *testing.T) {
 	}
 	f.waitStatus(d, "success")
 	all := strings.Join(f.ex.cmds, "\n")
-	for _, s := range []string{"docker network create " + want.Shared, "docker network create " + want.Ingress, "--network " + want.Shared + " ", "--pids-limit 512"} {
+	for _, s := range []string{"docker network create -o com.docker.network.bridge.name=ghm2 " + want.Shared, "docker network create -o com.docker.network.bridge.name=ghmi2 " + want.Ingress, "--network " + want.Shared + " ", "--pids-limit 512"} {
 		if !strings.Contains(all, s) {
 			t.Errorf("the member's deployment does not %q", s)
 		}

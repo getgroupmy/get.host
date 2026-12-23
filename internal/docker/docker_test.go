@@ -1389,7 +1389,9 @@ func TestMemberNetworks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	for _, want := range []string{"network create gethost", "network create gethost-ingress", "network create gethost-m7", "network create gethost-ingress-m7", "network connect gethost-ingress-m7 gethost-proxy"} {
+	for _, want := range []string{"network create gethost", "network create gethost-ingress",
+		"network create -o com.docker.network.bridge.name=ghm7 gethost-m7", "network create -o com.docker.network.bridge.name=ghmi7 gethost-ingress-m7",
+		"network connect gethost-ingress-m7 gethost-proxy"} {
 		if !called(calls, want) {
 			t.Errorf("ensuring a member's networks does not %q: %v", want, calls)
 		}
