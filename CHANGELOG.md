@@ -7,6 +7,15 @@ A new version is published by adding its section here, above the previous one, a
 Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
 their Changelog page and, where that is switched on, install it themselves.
 
+## [Unreleased]
+
+### Added
+
+- Accounts own what they create. A member sees and changes only its own projects (with their
+  applications, databases, deployments and backups), deploy keys and activity, and deploys only to this
+  machine; administrators see everything, with the owner shown on each project. Servers are managed by
+  administrators only. Projects and keys from before belong to the first administrator.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

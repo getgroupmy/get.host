@@ -167,25 +167,26 @@ func (s *Store) DeleteAPIToken(userID, id int64) error {
 type Key struct {
 	ID         int64     `json:"id"`
 	UUID       string    `json:"uuid"`
+	OwnerID    int64     `json:"owner_id"` // the account it belongs to (0: administrators only)
 	Name       string    `json:"name"`
 	PrivateKey string    `json:"-"`
 	PublicKey  string    `json:"public_key"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-func (s *Store) CreateKey(name, priv, pub string) (*Key, error) {
+func (s *Store) CreateKey(ownerID int64, name, priv, pub string) (*Key, error) {
 	u := NewUUID()
-	if _, err := s.DB.Exec(`INSERT INTO keys(uuid,name,private_key,public_key,created_at) VALUES(?,?,?,?,?)`, u, name, priv, pub, now()); err != nil {
+	if _, err := s.DB.Exec(`INSERT INTO keys(uuid,owner_id,name,private_key,public_key,created_at) VALUES(?,?,?,?,?,?)`, u, ownerID, name, priv, pub, now()); err != nil {
 		return nil, err
 	}
 	return s.KeyByUUID(u)
 }
 
-const keyCols = `id,uuid,name,private_key,public_key,created_at`
+const keyCols = `id,uuid,owner_id,name,private_key,public_key,created_at`
 
 func scanKey(sc interface{ Scan(...any) error }) (*Key, error) {
 	k := &Key{}
-	if err := sc.Scan(&k.ID, &k.UUID, &k.Name, &k.PrivateKey, &k.PublicKey, &k.CreatedAt); err != nil {
+	if err := sc.Scan(&k.ID, &k.UUID, &k.OwnerID, &k.Name, &k.PrivateKey, &k.PublicKey, &k.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -358,6 +359,7 @@ func (s *Store) DeleteServer(id int64) error {
 type Project struct {
 	ID           int64         `json:"id"`
 	UUID         string        `json:"uuid"`
+	OwnerID      int64         `json:"owner_id"` // the account it belongs to (0: administrators only)
 	Name         string        `json:"name"`
 	Description  string        `json:"description"`
 	CreatedAt    time.Time     `json:"created_at"`
@@ -372,9 +374,9 @@ type Environment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func (s *Store) CreateProject(name, desc string) (*Project, error) {
+func (s *Store) CreateProject(ownerID int64, name, desc string) (*Project, error) {
 	u := NewUUID()
-	res, err := s.DB.Exec(`INSERT INTO projects(uuid,name,description,created_at) VALUES(?,?,?,?)`, u, name, desc, now())
+	res, err := s.DB.Exec(`INSERT INTO projects(uuid,owner_id,name,description,created_at) VALUES(?,?,?,?,?)`, u, ownerID, name, desc, now())
 	if err != nil {
 		return nil, err
 	}
@@ -392,8 +394,8 @@ func (s *Store) UpdateProject(p *Project) error {
 
 func (s *Store) ProjectByUUID(u string) (*Project, error) {
 	p := &Project{}
-	if err := s.DB.QueryRow(`SELECT id,uuid,name,description,created_at FROM projects WHERE uuid=?`, u).
-		Scan(&p.ID, &p.UUID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
+	if err := s.DB.QueryRow(`SELECT id,uuid,owner_id,name,description,created_at FROM projects WHERE uuid=?`, u).
+		Scan(&p.ID, &p.UUID, &p.OwnerID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
 		return nil, ErrNotFound
 	}
 	envs, err := s.Environments(p.ID)
@@ -430,6 +432,25 @@ func (s *Store) Projects() ([]Project, error) {
 		out = append(out, *p)
 	}
 	return out, nil
+}
+
+// EnvironmentOwner returns the account that the project of an environment belongs to.
+func (s *Store) EnvironmentOwner(envID int64) (int64, error) {
+	var owner int64
+	err := s.DB.QueryRow(`SELECT p.owner_id FROM environments e JOIN projects p ON p.id = e.project_id WHERE e.id=?`, envID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return owner, err
+}
+
+// Owned counts the projects and deploy keys that belong to an account.
+func (s *Store) Owned(userID int64) (projects, keys int, err error) {
+	if err = s.DB.QueryRow(`SELECT COUNT(*) FROM projects WHERE owner_id=?`, userID).Scan(&projects); err != nil {
+		return
+	}
+	err = s.DB.QueryRow(`SELECT COUNT(*) FROM keys WHERE owner_id=?`, userID).Scan(&keys)
+	return
 }
 
 func (s *Store) DeleteProject(id int64) error {

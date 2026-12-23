@@ -114,6 +114,12 @@ var migrations = []string{
 	`ALTER TABLE resources ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE resources ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0`,
 	`CREATE UNIQUE INDEX resources_preview ON resources(parent_id, pr_number) WHERE parent_id <> 0`,
+	// Projects and deploy keys belong to an account: a member sees and changes only their own,
+	// an administrator everything. What existed before belongs to the first administrator.
+	`ALTER TABLE projects ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0`,
+	`UPDATE projects SET owner_id = COALESCE((SELECT MIN(id) FROM users WHERE is_admin = 1), 0)`,
+	`ALTER TABLE keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0`,
+	`UPDATE keys SET owner_id = COALESCE((SELECT MIN(id) FROM users WHERE is_admin = 1), 0)`,
 }
 
 func (s *Store) migrate() error {

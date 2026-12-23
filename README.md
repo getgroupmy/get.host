@@ -51,7 +51,9 @@ Linux box.
   log.
 - **Notifications**: Slack, Discord, ntfy or any JSON webhook, for failed deploys, failed backups, stopped
   apps and unreachable servers.
-- **REST API** with bearer tokens. Multiple users, with admins.
+- **Accounts**: administrators see and manage everything; members see only their own projects, deploy keys
+  and activity, and deploy only to this machine.
+- **REST API** with bearer tokens.
 
 ## Install on a Mac mini (M4 / M4 Pro)
 
@@ -310,8 +312,9 @@ again each time it ends. The log of the deployment names the services that were 
 
 | Concept | What it is |
 |---|---|
+| Account | An administrator, or a member. A member sees and changes only the projects and deploy keys it owns, and deploys only to this machine; servers, settings, accounts and updates are for administrators. An account that still owns projects or keys cannot be deleted. |
 | Server | A Docker host: this machine (`local`) or SSH. Every resource runs on one server. |
-| Project / Environment | Folders for resources. Each project starts with `production`. |
+| Project / Environment | Folders for resources, owned by the account that created them (shown to administrators). Each project starts with `production`. |
 | Application | Git repo or image → container `gh-<uuid>-<deploy>`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Database | Container `gh-<uuid>` with volume `gh-<uuid>-data`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Service | A compose project named `gh-<uuid>`, built from a template or your own compose file. |
@@ -500,9 +503,10 @@ dashboard shows the released sections only.
 
 ## Security notes
 
-- Everyone with a login can deploy to every server. Host port mappings and host-path volumes give root-level
-  access to that server, so only invite people you trust. Only admins can manage users and instance
-  settings.
+- Members see and change only their own projects, and deploy only to the machine GET.host runs on;
+  administrators manage servers, accounts and settings. What a member deploys is not yet confined: host port
+  mappings, host-path volumes and compose files give root-level access to that machine, and containers can
+  reach your network. So only give accounts to people you trust.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. A session is a cookie plus a key that
   only the dashboard page holds and sends in a header: a request that brings the cookie alone — from another
   site, or from an application that is served under the same host name — is refused. Signing in and the

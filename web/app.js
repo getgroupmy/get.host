@@ -309,7 +309,7 @@ function layout(active, ...content) {
       h('nav', { class: 'nav' },
         link('#/', 'dash', 'Dashboard', 'dash'),
         link('#/projects', 'proj', 'Projects', 'projects'),
-        link('#/servers', 'server', 'Servers', 'servers'),
+        ME && ME.is_admin ? link('#/servers', 'server', 'Servers', 'servers') : null,
         link('#/keys', 'key', 'Keys', 'keys'),
         link('#/changelog', 'log', 'Changelog', 'changelog', true),
         link('#/settings', 'gear', 'Settings', 'settings')),
@@ -387,16 +387,17 @@ async function dashboardPage(nav) {
     const sc = data.status_counts || {};
     const recent = data.recent_deployments || [];
     const trouble = TROUBLE.reduce((n, s) => n + (sc[s] || 0), 0);
+    const admin = ME && ME.is_admin; // members are not shown servers, only what they run
     put(box,
-      data.servers.some((s) => s.proxy_status !== 'running') ? h('div', { class: 'notice', style: 'margin-bottom:16px' },
+      admin && data.servers.some((s) => s.proxy_status !== 'running') ? h('div', { class: 'notice', style: 'margin-bottom:16px' },
         'The reverse proxy is not running on every server. Domains only work once it is started — open the server and click ', h('b', null, 'Start proxy'), '.') : null,
       h('div', { class: 'grid cols-4', style: 'margin-bottom:20px' },
         stat(data.projects, 'Projects', '#/projects'),
         stat(data.resources, 'Resources'),
         stat(sc.running || 0, 'Running'),
         stat(trouble, 'Need attention')),
-      h('div', { class: 'grid cols-2' },
-        h('div', { class: 'card flush' },
+      h('div', { class: admin ? 'grid cols-2' : 'grid' },
+        !admin ? null : h('div', { class: 'card flush' },
           h('div', { style: 'padding:16px 16px 4px' }, h('h2', null, 'Servers')),
           h('table', null, h('tbody', null, data.servers.map((s) =>
             h('tr', { class: 'click', onclick: rowOpen('#/servers/' + s.uuid) },
@@ -442,7 +443,9 @@ async function projectsPage(nav) {
     h('a', { class: 'tile', href: p.environments && p.environments.length ? '#/env/' + p.environments[0].uuid : '#/projects' },
       h('div', { class: 'title' }, p.name),
       h('div', { class: 'meta' }, p.description || 'No description'),
-      h('div', { class: 'meta' }, p.resource_count + ' resource' + (p.resource_count === 1 ? '' : 's') + ' · ' + (p.environments || []).map((e) => e.name).join(', '))))));
+      h('div', { class: 'meta' }, p.resource_count + ' resource' + (p.resource_count === 1 ? '' : 's') + ' · ' + (p.environments || []).map((e) => e.name).join(', ')),
+      // an administrator sees everybody's projects: whose is whose
+      ME.is_admin && p.owner_email && p.owner_email !== ME.email ? h('div', { class: 'meta' }, 'Owner: ' + p.owner_email) : null))));
 }
 
 // projectDialog creates a project or, given one, edits its name and description.
@@ -731,7 +734,7 @@ async function tabOverview(r, body, nav) {
   } else if (r.kind !== 'database') {
     add('Compose project', h('span', { class: 'mono' }, r.container_name));
   }
-  add('Server', h('a', { href: '#/servers/' + r.server_uuid }, r.server_name));
+  add('Server', ME.is_admin ? h('a', { href: '#/servers/' + r.server_uuid }, r.server_name) : r.server_name);
   add('Created', new Date(r.created_at).toLocaleString());
   attach(body, h('div', { class: 'card' }, dl));
   if (r.urls.some((u) => /^https?:\/\/[^/]*\.localhost(:\d+)?(\/|$)/.test(u))) {
@@ -1768,7 +1771,9 @@ async function route() {
       case 'new': return await newResourcePage(nav, parts[1]);
       case 'r': return await resourcePage(nav, parts[1], parts[2]);
       case 'd': return await deploymentPage(nav, parts[1]);
-      case 'servers': return parts[1] ? await serverPage(nav, parts[1]) : await serversPage(nav);
+      case 'servers':
+        if (!ME.is_admin) { location.hash = '#/'; return; } // servers are for administrators
+        return parts[1] ? await serverPage(nav, parts[1]) : await serversPage(nav);
       case 'keys': return await keysPage(nav);
       case 'settings': return await settingsPage(nav);
       case 'changelog': return await changelogPage(nav);

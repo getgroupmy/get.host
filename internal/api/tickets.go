@@ -76,7 +76,7 @@ func (b *ticketBox) holder(id, backup string) (userID int64, valid bool) {
 func (s *Server) backupTicket(w http.ResponseWriter, r *http.Request, u *store.User) {
 	// Whether there is something to download is found out now. What the download itself answers is
 	// shown by the browser in place of the dashboard.
-	b, _, stream := s.openBackup(w, r)
+	b, _, stream := s.openBackup(w, r, u)
 	if stream == nil {
 		return
 	}

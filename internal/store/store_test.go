@@ -26,7 +26,7 @@ func seed(t *testing.T, s *Store) *Resource {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := s.CreateProject("demo", "")
+	p, err := s.CreateProject(0, "demo", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestEnvironmentAndHostKeyRules(t *testing.T) {
 	if err := s.DeleteEnvironment(env.ID); err == nil {
 		t.Fatal("an environment with resources must not be deleted")
 	}
-	p, _ := s.CreateProject("empty", "")
+	p, _ := s.CreateProject(0, "empty", "")
 	if err := s.DeleteEnvironment(p.Environments[0].ID); err == nil {
 		t.Fatal("the last environment of a project must not be deleted")
 	}
@@ -254,5 +254,51 @@ func TestIsFailure(t *testing.T) {
 	}
 	if err := s.DeleteAPIToken(1, 12345); !errors.Is(err, ErrNotFound) {
 		t.Errorf("removing a token that is not there: %v, want ErrNotFound", err)
+	}
+}
+
+// Projects and deploy keys from before accounts owned them go to the first administrator, not to
+// whichever account came first.
+func TestOwnersOfWhatExistedBefore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _ := s.CreateUser("member@example.com", "x", false)
+	admin, _ := s.CreateUser("admin@example.com", "x", true)
+	s.CreateUser("second-admin@example.com", "x", true)
+	p, err := s.CreateProject(0, "old", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := s.CreateKey(0, "old-key", "priv", "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// back to the database of a version without owners
+	for _, q := range []string{
+		`ALTER TABLE projects DROP COLUMN owner_id`,
+		`ALTER TABLE keys DROP COLUMN owner_id`,
+		fmt.Sprintf(`DELETE FROM schema_version WHERE v > %d`, len(migrations)-4),
+	} {
+		if _, err := s.DB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.DB.Close()
+
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	if got, _ := s.ProjectByID(p.ID); got == nil || got.OwnerID != admin.ID {
+		t.Errorf("the old project belongs to %+v, want the first administrator %d (not the member %d)", got, admin.ID, member.ID)
+	}
+	if got, _ := s.KeyByID(k.ID); got == nil || got.OwnerID != admin.ID {
+		t.Errorf("the old key belongs to %+v, want %d", got, admin.ID)
+	}
+	if n, keys, _ := s.Owned(admin.ID); n != 1 || keys != 1 {
+		t.Errorf("the administrator owns %d projects and %d keys", n, keys)
 	}
 }

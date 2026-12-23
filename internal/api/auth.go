@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -474,6 +475,16 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, u *store.Use
 	target, err := s.Store.UserByID(id)
 	if err != nil {
 		fail(w, err)
+		return
+	}
+	// what an account owns would be left to nobody: administrators only, out of everyone's lists
+	projects, keys, err := s.Store.Owned(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if projects > 0 || keys > 0 {
+		writeErr(w, 409, fmt.Sprintf("%s still owns %d projects and %d deploy keys — delete them first", target.Email, projects, keys))
 		return
 	}
 	if err := s.Store.DeleteUser(id); err != nil {
