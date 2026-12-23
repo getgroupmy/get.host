@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -345,6 +346,24 @@ func (s *Server) hostInUse(host string) (*store.Resource, string, error) {
 	return nil, "", nil
 }
 
+// domainTaken says which resource already has a domain.
+type domainTaken struct{ domain, kind, name string }
+
+func (e domainTaken) Error() string {
+	return fmt.Sprintf("%s is already used by the %s “%s”", e.domain, e.kind, e.name)
+}
+
+// checkDomains is domainConflict for a request of u: a member is not told the name of another
+// account's resource.
+func (s *Server) checkDomains(u *store.User, domains []string, serverID, selfID int64) error {
+	err := s.domainConflict(domains, serverID, selfID)
+	var taken domainTaken
+	if !u.IsAdmin && errors.As(err, &taken) {
+		return fmt.Errorf("%s is already taken", taken.domain)
+	}
+	return err
+}
+
 // domainConflict reports whether one of the domains is already taken: by another resource on the
 // server (selfID is the one being saved), where two routes for the same host and path would take
 // requests from each other at random, or by GET.host's own dashboard.
@@ -373,7 +392,7 @@ func (s *Server) domainConflict(domains []string, serverID, selfID int64) error 
 		}
 		for _, d := range resourceDomains(&resources[i]) {
 			if mine, taken := want[docker.DomainKey(d)]; taken {
-				return fmt.Errorf("%s is already used by the %s “%s”", mine, resources[i].Kind, resources[i].Name)
+				return domainTaken{mine, resources[i].Kind, resources[i].Name}
 			}
 		}
 	}

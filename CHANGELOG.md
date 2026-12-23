@@ -15,6 +15,11 @@ their Changelog page and, where that is switched on, install it themselves.
   applications, databases, deployments and backups), deploy keys and activity, and deploys only to this
   machine; administrators see everything, with the owner shown on each project. Servers are managed by
   administrators only. Projects and keys from before belong to the first administrator.
+- What a member deploys stays inside its containers: each member's resources are on networks of their
+  own, out of reach of other accounts' containers; no ports or folders of the server, no
+  `host.docker.internal`, no compose files of their own; repositories from GitHub, GitLab, Bitbucket or
+  Codeberg and images from registries on the internet; addresses under the wildcard domain; memory and
+  CPUs within limits an administrator sets in Settings, and at most 512 processes.
 
 ## [0.2.0] - 2026-12-15
 

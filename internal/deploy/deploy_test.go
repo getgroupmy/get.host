@@ -1840,3 +1840,44 @@ func TestActionRecordsTheStatusBeforeLettingGo(t *testing.T) {
 		t.Error("the resource is still held after the action")
 	}
 }
+
+// A member's database runs on the member's own network, with a cap on its processes; an
+// administrator's on the shared one, as before.
+func TestMembersResourcesGetTheirOwnNetworks(t *testing.T) {
+	f := newFixture(t)
+	if p := f.e.Placement(f.db); p.Member || p.Nets != docker.DefaultNetworks {
+		t.Errorf("a project of nobody's: %+v", p)
+	}
+	admin, _ := f.st.CreateUser("admin@example.com", "x", true)
+	member, _ := f.st.CreateUser("member@example.com", "x", false)
+	own := func(u *store.User) {
+		if _, err := f.st.DB.Exec(`UPDATE projects SET owner_id=?`, u.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own(admin)
+	if p := f.e.Placement(f.db); p.Member || p.Nets != docker.DefaultNetworks {
+		t.Errorf("an administrator's project: %+v", p)
+	}
+	own(member)
+	want := docker.MemberNetworks(member.ID)
+	if p := f.e.Placement(f.db); !p.Member || p.Nets != want {
+		t.Errorf("a member's project: %+v", p)
+	}
+
+	f.start()
+	d, err := f.e.Enqueue(f.db, "manual", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.waitStatus(d, "success")
+	all := strings.Join(f.ex.cmds, "\n")
+	for _, s := range []string{"docker network create " + want.Shared, "docker network create " + want.Ingress, "--network " + want.Shared + " ", "--pids-limit 512"} {
+		if !strings.Contains(all, s) {
+			t.Errorf("the member's deployment does not %q", s)
+		}
+	}
+	if strings.Contains(all, "--network gethost ") {
+		t.Error("the member's database joined the shared network")
+	}
+}

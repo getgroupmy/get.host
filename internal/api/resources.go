@@ -420,7 +420,11 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		fail(w, err)
 		return
 	}
-	if err := s.domainConflict(domains, sv.ID, 0); err != nil {
+	if err := s.memberRules(u, config); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.checkDomains(u, domains, sv.ID, 0); err != nil {
 		fail(w, err)
 		return
 	}
@@ -596,7 +600,11 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 			}
 			config, domains = c, c.Domains
 		}
-		if err := s.domainConflict(domains, sv.ID, res.ID); err != nil {
+		if err := s.memberRules(u, config); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := s.checkDomains(u, domains, sv.ID, res.ID); err != nil {
 			fail(w, err)
 			return
 		}

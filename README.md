@@ -52,7 +52,8 @@ Linux box.
 - **Notifications**: Slack, Discord, ntfy or any JSON webhook, for failed deploys, failed backups, stopped
   apps and unreachable servers.
 - **Accounts**: administrators see and manage everything; members see only their own projects, deploy keys
-  and activity, and deploy only to this machine.
+  and activity, deploy only to this machine, and what they deploy stays in its containers (see
+  [Members](#members)).
 - **REST API** with bearer tokens.
 
 ## Install on a Mac mini (M4 / M4 Pro)
@@ -330,6 +331,23 @@ resource; you never need to use it.
 Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASSWORD_<NAME>}`,
 `${GH_USER_<NAME>}` and `${GH_SECRET_<NAME>}`. The generated values are stored as the service's variables.
 
+## Members
+
+An account that is not an administrator is a member. What a member deploys is held to these rules, so
+that it stays inside its containers:
+
+| | A member's resources |
+|---|---|
+| Networks | Their own pair, `gethost-m<id>` and `gethost-ingress-m<id>`: a member's apps reach that member's databases by name, and no other account's containers or administrators' (the proxy joins each member's ingress network). |
+| The host | No ports on the server, no folders of the server (named volumes only), no `host.docker.internal`. |
+| Compose | No compose files of their own; one-click services as they come. |
+| Code and images | Repositories from GitHub, GitLab, Bitbucket or Codeberg; images from registries on the internet, not from an address, `localhost` or a local network name. |
+| Addresses | One name under the wildcard domain (`my-app.apps.example.com`), not starting with `pr-` (the previews' names). An address another account has is "already taken", without saying whose. |
+| Limits | Memory and CPUs per container at most what *Settings → Members* says (512m and 1 CPU unless changed), which is also what a container gets when nothing is asked for; at most 512 processes. |
+
+What is not confined yet: containers and builds can open connections to anything the server can reach,
+your local network included, and one-click services have no memory limit.
+
 ## Domains and addresses
 
 - Write a domain as `app.example.com` or `https://app.example.com` for HTTPS with a Let's Encrypt
@@ -503,10 +521,11 @@ dashboard shows the released sections only.
 
 ## Security notes
 
-- Members see and change only their own projects, and deploy only to the machine GET.host runs on;
-  administrators manage servers, accounts and settings. What a member deploys is not yet confined: host port
-  mappings, host-path volumes and compose files give root-level access to that machine, and containers can
-  reach your network. So only give accounts to people you trust.
+- Members see and change only their own projects, deploy only to the machine GET.host runs on, and what
+  they deploy is kept inside its containers and away from other accounts' (see [Members](#members)).
+  Administrators manage servers, accounts and settings, and their own resources may use host ports,
+  host folders and compose files, which give root-level access to the server. A member's containers can
+  still connect to your local network: until that is closed off, give accounts only to people you trust.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. A session is a cookie plus a key that
   only the dashboard page holds and sends in a header: a request that brings the cookie alone — from another
   site, or from an application that is served under the same host name — is refused. Signing in and the

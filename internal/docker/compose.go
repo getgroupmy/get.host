@@ -297,14 +297,15 @@ func (m *ComposeModel) RoutableMain(main string) bool {
 // would be answered by whichever project came first. Connected this way, a container is known on the
 // shared networks by the names of GET.host only. Run it between `compose create` and `compose up`,
 // so the containers start with all their networks; running it again changes nothing.
-func AttachMain(uuid, service string) string {
+func AttachMain(n Networks, uuid, service string) string {
+	n = n.orDefault()
 	join := func(network, alias string) string {
 		return fmt.Sprintf(`[ "$(%s)" = yes ] || docker network connect --alias %s %s "$c" || exit 1; `,
 			OnNetwork(network, `"$c"`), q(alias), network)
 	}
 	return fmt.Sprintf(`for c in $(docker ps -aq --filter %s --filter %s --filter label=com.docker.compose.oneoff=False); do `,
 		q("label="+ComposeProjectLabel+"="+ContainerName(uuid)), q("label="+ComposeServiceLabel+"="+service)) +
-		join(Network, ContainerName(uuid)) + join(IngressNetwork, LiveAlias(uuid)) + "done"
+		join(n.Shared, ContainerName(uuid)) + join(n.Ingress, LiveAlias(uuid)) + "done"
 }
 
 // MainContainerLabels prints the labels of each container of a compose project's main service, as

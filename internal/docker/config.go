@@ -22,7 +22,9 @@ const (
 	// resource's live name (see LiveAlias). A container joins it when it is ready for requests, which
 	// is how a new version stays out of the way until it is healthy.
 	IngressNetwork = "gethost-ingress"
-	ProxyContainer = "gethost-proxy"
+	// MemberIngressPrefix starts the name of each member's ingress network (see MemberNetworks).
+	MemberIngressPrefix = "gethost-ingress-m"
+	ProxyContainer      = "gethost-proxy"
 	// ProxyImage names a minor release line: starting the proxy pulls its newest patch release.
 	ProxyImage = "traefik:v3.8"
 	// ProxyPingPort is where the proxy answers its own health check, inside its container only: /ping on

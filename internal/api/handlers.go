@@ -65,6 +65,7 @@ var settingDefaults = map[string]string{
 	"notify_backup_success": "0", "notify_backup_failed": "1",
 	"notify_resource_down": "1", "notify_server_unreachable": "1", "notify_update": "1",
 	update.SettingMode: update.DefaultMode, update.SettingHour: strconv.Itoa(update.DefaultHour),
+	SettingMemberMemory: defaultMemberMemory, SettingMemberCPU: defaultMemberCPU,
 }
 
 func (s *Server) settingsView(u *store.User) map[string]string {
@@ -154,6 +155,20 @@ func (s *Server) cleanSetting(k, v string) (string, error) {
 			return "", errors.New("the hour for updates is a number from 0 to 23")
 		}
 		v = strconv.Itoa(n)
+	case SettingMemberMemory:
+		if v == "" {
+			return defaultMemberMemory, nil
+		}
+		if n, ok := bytesOf(v); !ok || n < 6<<20 {
+			return "", errors.New("the memory limit for members looks like 512m or 2g (at least 6m)")
+		}
+	case SettingMemberCPU:
+		if v == "" {
+			return defaultMemberCPU, nil
+		}
+		if n, err := strconv.ParseFloat(v, 64); err != nil || n <= 0 || n > 1024 {
+			return "", errors.New("the CPU limit for members is a number of CPUs such as 0.5 or 2")
+		}
 	case "notify_webhook_url":
 		if v != "" {
 			if err := notify.ValidURL(v); err != nil {

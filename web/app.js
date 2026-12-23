@@ -1495,6 +1495,7 @@ async function settingsPage(nav) {
     notify_backup_failed: chk('notify_backup_failed'), notify_backup_success: chk('notify_backup_success'),
     notify_resource_down: chk('notify_resource_down'), notify_server_unreachable: chk('notify_server_unreachable'),
     notify_update: chk('notify_update'),
+    member_memory_limit: inp('member_memory_limit', '512m'), member_cpu_limit: inp('member_cpu_limit', '1'),
   };
   const save = h('button', { class: 'primary' }, 'Save settings');
   save.addEventListener('click', busy(save, async () => {
@@ -1517,6 +1518,11 @@ async function settingsPage(nav) {
         field('Wildcard domain', f.wildcard_domain, lan + 'With apps.example.com (and *.apps.example.com pointing to the server), new apps get name.apps.example.com.'),
         field('Let’s Encrypt email', f.acme_email, 'Optional: where Let’s Encrypt sends expiry warnings.'),
         field('Proxy HTTP port', f.proxy_http_port), field('Proxy HTTPS port', f.proxy_https_port, 'Certificates need the default ports 80 and 443 to be reachable from the internet. With other ports, http:// addresses carry the HTTP port (name:8080), while https:// addresses are expected to arrive through a router or tunnel that forwards 443 — write the port into a domain if it is opened directly. Restart the proxy on each server after changing a port.')),
+      h('h2', { style: 'margin-top:8px' }, 'Members'),
+      h('p', { class: 'muted' }, 'Accounts that are not administrators see only their own projects and deploy only to this machine: no ports or folders of the server, no compose files of their own, repositories from GitHub, GitLab, Bitbucket or Codeberg, addresses under the wildcard domain. Each of their containers gets at most:'),
+      h('div', { class: 'fields' },
+        field('Memory per container', f.member_memory_limit, 'Such as 512m or 2g. Also what a container gets when its owner asks for nothing.'),
+        field('CPUs per container', f.member_cpu_limit, 'Such as 0.5 or 2.')),
       h('h2', { style: 'margin-top:8px' }, 'Notifications'),
       field('Webhook URL', f.notify_webhook_url, 'Slack and Discord incoming webhooks, ntfy topics, or any endpoint that accepts JSON.'),
       h('div', { class: 'row', style: 'gap:18px;margin-bottom:14px' },
