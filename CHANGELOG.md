@@ -7,7 +7,7 @@ A new version is published by adding its section here, above the previous one, a
 Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
 their Changelog page and, where that is switched on, install it themselves.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-24
 
 ### Added
 
