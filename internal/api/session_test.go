@@ -235,16 +235,14 @@ func TestBackupDownloadTickets(t *testing.T) {
 	}
 	nobody.do("HEAD", link, nil).want(403)
 
+	// a member gets no ticket for a backup of somebody else's database
+	h.signedIn(false).do("POST", "/api/backups/"+second+"/download-ticket", nil).want(404)
+
 	// it is whose it was: the download is recorded under that name, and an account that has been
 	// removed meanwhile downloads nothing
-	member := h.signedIn(false)
+	member := h.signedIn(true)
 	link = ticket(member, second)
-	var memberEmail string
-	for _, u := range c.do("GET", "/api/users", nil).want(200).list() {
-		if u["is_admin"] != true {
-			memberEmail, _ = u["email"].(string)
-		}
-	}
+	memberEmail, _ := member.do("GET", "/api/me", nil).want(200).object()["email"].(string)
 	nobody.do("GET", link, nil).want(200)
 	recorded := false
 	for _, a := range c.do("GET", "/api/audit", nil).want(200).list() {

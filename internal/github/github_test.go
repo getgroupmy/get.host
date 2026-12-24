@@ -178,7 +178,7 @@ func TestReporter(t *testing.T) {
 	}
 
 	// the previews of an application share one context, named after the application
-	proj, err := st.CreateProject("p", "")
+	proj, err := st.CreateProject(0, "p", "")
 	if err != nil {
 		t.Fatal(err)
 	}

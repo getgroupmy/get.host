@@ -238,6 +238,11 @@ class Run:
 
     def proxy(self):
         say("== The proxy")
+        if self.args.proxy_https_port and not self.proxy_running:
+            # something else listens on 443 (GitHub's runners do since image 20261214): the proxy
+            # takes another HTTPS port; the checks use HTTP
+            self.api.ok("PUT", "/api/settings", {"proxy_https_port": str(self.args.proxy_https_port)})
+            note("the proxy's HTTPS port is %d" % self.args.proxy_https_port)
         settings = self.api.ok("GET", "/api/settings")
         self.http_port = int(settings.get("proxy_http_port") or 80)
         if self.proxy_running:
@@ -614,6 +619,9 @@ def main():
     ap.add_argument("--restart-docker", metavar="COMMAND", default="",
                     help="also restart Docker with this command once everything runs (it interrupts every container on the "
                          "machine) and check that all of it comes back by itself; for example 'colima stop && colima start'")
+    ap.add_argument("--proxy-https-port", type=int, default=0, metavar="PORT",
+                    help="start the proxy with this HTTPS port instead of the one in the settings (443 when unset), "
+                         "for a machine where something else holds 443")
     args = ap.parse_args()
     r = Run(args)
     try:

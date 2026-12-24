@@ -309,7 +309,7 @@ function layout(active, ...content) {
       h('nav', { class: 'nav' },
         link('#/', 'dash', 'Dashboard', 'dash'),
         link('#/projects', 'proj', 'Projects', 'projects'),
-        link('#/servers', 'server', 'Servers', 'servers'),
+        ME && ME.is_admin ? link('#/servers', 'server', 'Servers', 'servers') : null,
         link('#/keys', 'key', 'Keys', 'keys'),
         link('#/changelog', 'log', 'Changelog', 'changelog', true),
         link('#/settings', 'gear', 'Settings', 'settings')),
@@ -372,10 +372,119 @@ function authPage(setup) {
     })();
   });
   put($app, h('div', { class: 'auth' }, h('div', { class: 'card' },
-    h('div', { class: 'brand' }, h('img', { src: '/logo.svg', alt: '' }), h('span', null, 'GET', h('b', null, '.'), 'host')),
+    brandLink(),
     h('p', { class: 'lead' }, setup ? 'Welcome! Create the first admin account for this instance.' : 'Sign in to deploy and manage your apps.'),
-    form)));
+    form,
+    !setup && STATE.signup_open ? h('p', { class: 'auth-alt' }, 'New here? ', h('a', { href: '#/signup' }, 'Create an account')) : null)));
   email.focus();
+}
+
+function brandLink() {
+  return h('a', { class: 'brand', href: '#/' }, h('img', { src: '/logo.svg', alt: '' }), h('span', null, 'GET', h('b', null, '.'), 'host'));
+}
+
+// signedOutPage is what a visitor without a session sees: with sign-up open, a landing page that
+// says what this instance offers, the sign-up form and the link from the confirmation email;
+// otherwise the sign-in form, as for a private instance.
+function signedOutPage(hash) {
+  const [page, arg] = hash.split('/').filter(Boolean);
+  if (STATE.needs_setup) return authPage(true);
+  if (page === 'verify' && arg) return verifyPage(arg);
+  if (!STATE.signup_open || page === 'login') return authPage(false);
+  if (page === 'signup') return signupPage();
+  return landingPage();
+}
+
+function landingPage() {
+  const apps = STATE.apps_domain || 'example.com';
+  const name = STATE.instance_name || 'GET.host';
+  const feature = (icon, title, text) => h('div', { class: 'tile' }, h('div', { class: 'title' }, h('span', { class: 'feature-icon', html: ICONS[icon] }), title), h('div', { class: 'meta' }, text));
+  put($app, h('div', { class: 'landing' },
+    h('header', { class: 'landing-top' }, brandLink(),
+      h('nav', null, h('a', { href: '#/login' }, 'Sign in'), h('a', { class: 'btn primary', href: '#/signup' }, 'Get started'))),
+    h('section', { class: 'hero' },
+      h('h1', null, 'Deploy from Git to your own address in minutes'),
+      h('p', { class: 'lead' }, `Connect a repository and ${name} builds it, runs it and serves it at your-app.${apps} with HTTPS. Every push deploys; every pull request gets a preview.`),
+      h('div', { class: 'row', style: 'justify-content:center;gap:10px' },
+        h('a', { class: 'btn primary big', href: '#/signup' }, 'Create a free account'),
+        h('a', { class: 'btn big', href: '#/login' }, 'Sign in'))),
+    h('section', { class: 'grid cols-3 features' },
+      feature('proj', 'Push to deploy', 'GitHub, GitLab, Bitbucket or Codeberg. Dockerfile, Node, static sites or Nixpacks: detected for you.'),
+      feature('log', 'Preview every pull request', `Each pull request gets its own address, pr-12-your-app.${apps}, and a link on GitHub.`),
+      feature('dash', 'Databases with backups', 'PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey, backed up daily and restored in a click.'),
+      feature('gear', 'One-click services', 'Uptime Kuma, n8n, Umami, Ghost, WordPress, Grafana and more, ready in a minute.'),
+      feature('key', 'Your apps, your address', `Every app answers at a name of your choosing under ${apps}, with HTTPS.`),
+      feature('server', 'Logs and rollbacks', 'Live build and app logs, environment variables, and a way back to any earlier version.')),
+    h('section', { class: 'steps' },
+      h('h2', null, 'How it works'),
+      h('ol', null,
+        h('li', null, h('b', null, 'Sign up'), ' with your email address and confirm it.'),
+        h('li', null, h('b', null, 'Connect a repository'), ' and choose an address for your app.'),
+        h('li', null, h('b', null, 'Push'), ': your app builds and goes live; the next push replaces it without downtime.'))),
+    h('footer', { class: 'landing-foot muted small' }, STATE.instance_name ? STATE.instance_name + ' · runs on ' : 'Runs on ',
+      h('a', { href: 'https://github.com/getgroupmy/get.host', target: '_blank', rel: 'noopener' }, 'GET.host'))));
+}
+
+let turnstileLoading = null;
+// turnstileWidget shows Cloudflare's check against automated sign-ups and returns a function that
+// gives the token it produced ('' before it has one).
+function turnstileWidget(box) {
+  if (!STATE.turnstile_site_key) return () => '';
+  let token = '';
+  turnstileLoading = turnstileLoading || new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.async = true;
+    s.onload = resolve;
+    s.onerror = () => { turnstileLoading = null; reject(new Error('the check against automated sign-ups could not be loaded')); };
+    document.head.appendChild(s);
+  });
+  turnstileLoading.then(() => window.turnstile.render(box, {
+    sitekey: STATE.turnstile_site_key,
+    callback: (t) => { token = t; },
+    'expired-callback': () => { token = ''; },
+  }), (e) => toast(e.message, true));
+  return () => token;
+}
+
+function signupPage() {
+  const email = h('input', { type: 'email', autocomplete: 'username', placeholder: 'you@example.com', required: true });
+  const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '8 to 72 characters', required: true });
+  const check = h('div', { class: 'turnstile' });
+  const token = turnstileWidget(check);
+  const btn = h('button', { class: 'primary', type: 'submit', style: 'width:100%;justify-content:center' }, 'Create account');
+  const form = h('form', null, field('Email', email), field('Password', pw), check, btn);
+  const card = h('div', { class: 'card' }, brandLink(),
+    h('p', { class: 'lead' }, 'Create your account. You confirm your email address, then you can deploy.'),
+    form,
+    h('p', { class: 'auth-alt' }, 'Already have an account? ', h('a', { href: '#/login' }, 'Sign in')));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(btn, async () => {
+      if (STATE.turnstile_site_key && !token()) throw new Error('wait for the check below the password to finish');
+      const r = await api('POST', '/api/auth/signup', { email: email.value, password: pw.value, turnstile: token() });
+      put(card, brandLink(), h('div', { class: 'sent' },
+        h('h2', null, 'Check your email'),
+        h('p', null, r.message.replace(/^Check your email: /, ''), ' It went to ', h('b', null, email.value), '.'),
+        h('p', { class: 'muted small' }, 'Nothing arrived? Look in the spam folder. Signing in sends a new link.')),
+        h('p', { class: 'auth-alt' }, h('a', { href: '#/login' }, 'Sign in')));
+    })();
+  });
+  put($app, h('div', { class: 'auth' }, card));
+  email.focus();
+}
+
+async function verifyPage(token) {
+  const card = h('div', { class: 'card' }, brandLink(), h('p', { class: 'lead' }, 'Confirming your email address…'));
+  put($app, h('div', { class: 'auth' }, card));
+  try {
+    const session = await api('POST', '/api/auth/verify', { token });
+    rememberKey(session.session_key);
+    ME = null; // route() asks who is signed in now
+    location.hash = '#/projects';
+  } catch (e) {
+    put(card, brandLink(), h('p', { class: 'lead' }, e.message), h('p', { class: 'auth-alt' }, h('a', { href: '#/login' }, 'Sign in')));
+  }
 }
 
 // ---------------------------------------------------------------- dashboard
@@ -387,16 +496,17 @@ async function dashboardPage(nav) {
     const sc = data.status_counts || {};
     const recent = data.recent_deployments || [];
     const trouble = TROUBLE.reduce((n, s) => n + (sc[s] || 0), 0);
+    const admin = ME && ME.is_admin; // members are not shown servers, only what they run
     put(box,
-      data.servers.some((s) => s.proxy_status !== 'running') ? h('div', { class: 'notice', style: 'margin-bottom:16px' },
+      admin && data.servers.some((s) => s.proxy_status !== 'running') ? h('div', { class: 'notice', style: 'margin-bottom:16px' },
         'The reverse proxy is not running on every server. Domains only work once it is started — open the server and click ', h('b', null, 'Start proxy'), '.') : null,
       h('div', { class: 'grid cols-4', style: 'margin-bottom:20px' },
         stat(data.projects, 'Projects', '#/projects'),
         stat(data.resources, 'Resources'),
         stat(sc.running || 0, 'Running'),
         stat(trouble, 'Need attention')),
-      h('div', { class: 'grid cols-2' },
-        h('div', { class: 'card flush' },
+      h('div', { class: admin ? 'grid cols-2' : 'grid' },
+        !admin ? null : h('div', { class: 'card flush' },
           h('div', { style: 'padding:16px 16px 4px' }, h('h2', null, 'Servers')),
           h('table', null, h('tbody', null, data.servers.map((s) =>
             h('tr', { class: 'click', onclick: rowOpen('#/servers/' + s.uuid) },
@@ -442,7 +552,9 @@ async function projectsPage(nav) {
     h('a', { class: 'tile', href: p.environments && p.environments.length ? '#/env/' + p.environments[0].uuid : '#/projects' },
       h('div', { class: 'title' }, p.name),
       h('div', { class: 'meta' }, p.description || 'No description'),
-      h('div', { class: 'meta' }, p.resource_count + ' resource' + (p.resource_count === 1 ? '' : 's') + ' · ' + (p.environments || []).map((e) => e.name).join(', '))))));
+      h('div', { class: 'meta' }, p.resource_count + ' resource' + (p.resource_count === 1 ? '' : 's') + ' · ' + (p.environments || []).map((e) => e.name).join(', ')),
+      // an administrator sees everybody's projects: whose is whose
+      ME.is_admin && p.owner_email && p.owner_email !== ME.email ? h('div', { class: 'meta' }, 'Owner: ' + p.owner_email) : null))));
 }
 
 // projectDialog creates a project or, given one, edits its name and description.
@@ -731,7 +843,7 @@ async function tabOverview(r, body, nav) {
   } else if (r.kind !== 'database') {
     add('Compose project', h('span', { class: 'mono' }, r.container_name));
   }
-  add('Server', h('a', { href: '#/servers/' + r.server_uuid }, r.server_name));
+  add('Server', ME.is_admin ? h('a', { href: '#/servers/' + r.server_uuid }, r.server_name) : r.server_name);
   add('Created', new Date(r.created_at).toLocaleString());
   attach(body, h('div', { class: 'card' }, dl));
   if (r.urls.some((u) => /^https?:\/\/[^/]*\.localhost(:\d+)?(\/|$)/.test(u))) {
@@ -1492,6 +1604,14 @@ async function settingsPage(nav) {
     notify_backup_failed: chk('notify_backup_failed'), notify_backup_success: chk('notify_backup_success'),
     notify_resource_down: chk('notify_resource_down'), notify_server_unreachable: chk('notify_server_unreachable'),
     notify_update: chk('notify_update'),
+    member_memory_limit: inp('member_memory_limit', '512m'), member_cpu_limit: inp('member_cpu_limit', '1'),
+    member_max_resources: inp('member_max_resources', '5'),
+    signup_mode: h('select', { disabled: !admin }, [['off', 'Off: only administrators make accounts'], ['open', 'Open: anyone can sign up']].map(([v, l]) => h('option', { value: v, selected: s.signup_mode === v }, l))),
+    smtp_host: inp('smtp_host', 'smtp.resend.com'), smtp_port: inp('smtp_port', '587'), smtp_user: inp('smtp_user', 'resend'),
+    smtp_password: Object.assign(inp('smtp_password', 'API key or password'), { type: 'password', autocomplete: 'new-password' }),
+    smtp_from: inp('smtp_from', 'GET.host <noreply@example.com>'),
+    turnstile_site_key: inp('turnstile_site_key', '0x4AAAAAAA…'),
+    turnstile_secret: Object.assign(inp('turnstile_secret', 'Secret key'), { type: 'password', autocomplete: 'new-password' }),
   };
   const save = h('button', { class: 'primary' }, 'Save settings');
   save.addEventListener('click', busy(save, async () => {
@@ -1514,6 +1634,22 @@ async function settingsPage(nav) {
         field('Wildcard domain', f.wildcard_domain, lan + 'With apps.example.com (and *.apps.example.com pointing to the server), new apps get name.apps.example.com.'),
         field('Let’s Encrypt email', f.acme_email, 'Optional: where Let’s Encrypt sends expiry warnings.'),
         field('Proxy HTTP port', f.proxy_http_port), field('Proxy HTTPS port', f.proxy_https_port, 'Certificates need the default ports 80 and 443 to be reachable from the internet. With other ports, http:// addresses carry the HTTP port (name:8080), while https:// addresses are expected to arrive through a router or tunnel that forwards 443 — write the port into a domain if it is opened directly. Restart the proxy on each server after changing a port.')),
+      !admin ? null : h('div', null,
+        h('h2', { style: 'margin-top:8px' }, 'Members and sign-up'),
+        h('p', { class: 'muted' }, 'Accounts that are not administrators see only their own projects and deploy only to this machine: no ports or folders of the server, no compose files of their own, repositories from GitHub, GitLab, Bitbucket or Codeberg, addresses under the wildcard domain, and networks of their own. On Linux, also run scripts/member-firewall.sh install as root: without it their containers can connect to your local network. Open sign-up on a server that has nothing else on its network.'),
+        h('div', { class: 'fields' },
+          field('Sign-up', f.signup_mode, 'Open: the sign-in page becomes a landing page with “Get started”. Needs the mail server below, a dashboard domain and a wildcard domain.'),
+          field('Resources per member', f.member_max_resources, 'Apps, databases and services; previews of pull requests do not count.'),
+          field('Memory per container', f.member_memory_limit, 'Such as 512m or 2g. Also what a container gets when its owner asks for nothing.'),
+          field('CPUs per container', f.member_cpu_limit, 'Such as 0.5 or 2.')),
+        h('h3', null, 'Email'),
+        h('p', { class: 'muted' }, 'Sends the link that confirms the address of a new account. Any SMTP service: Resend, Postmark, Amazon SES, Mailgun or your mail provider. Encrypted: port 465, or 587 with STARTTLS.'),
+        h('div', { class: 'fields' },
+          field('Mail server', f.smtp_host), field('Port', f.smtp_port), field('User name', f.smtp_user), field('Password', f.smtp_password),
+          field('Sender', f.smtp_from, 'An address of a domain the service may send for.')),
+        h('h3', null, 'Cloudflare Turnstile'),
+        h('p', { class: 'muted' }, 'Optional, recommended with open sign-up: keeps scripts from making accounts. Create a widget for the dashboard’s domain at dash.cloudflare.com → Turnstile.'),
+        h('div', { class: 'fields' }, field('Site key', f.turnstile_site_key), field('Secret key', f.turnstile_secret))),
       h('h2', { style: 'margin-top:8px' }, 'Notifications'),
       field('Webhook URL', f.notify_webhook_url, 'Slack and Discord incoming webhooks, ntfy topics, or any endpoint that accepts JSON.'),
       h('div', { class: 'row', style: 'gap:18px;margin-bottom:14px' },
@@ -1549,12 +1685,18 @@ async function settingsPage(nav) {
       }) }, 'Create token')),
 
     admin ? h('div', { class: 'card' }, h('h2', null, 'Users'),
-      h('p', { class: 'muted' }, 'Every user can deploy and manage all resources; administrators also manage users and these settings.'),
-      h('table', { style: 'margin-bottom:12px' }, h('tbody', null, users.map((u) => h('tr', null, h('td', null, u.email), h('td', null, u.is_admin ? h('span', { class: 'badge plain' }, 'admin') : ''),
-        h('td', { class: 'right' }, u.id === ME.id ? null : h('button', { class: 'small danger', onclick: busy(null, async () => {
-          if (!(await confirmDialog('Remove user', 'Remove ' + u.email + '?', 'Remove', true))) return;
-          await api('DELETE', '/api/users/' + u.id); route();
-        }) }, 'Remove')))))),
+      h('p', { class: 'muted' }, 'Administrators see and manage everything. Members see only their own projects. A suspended account cannot sign in, and its apps are stopped.'),
+      h('table', { style: 'margin-bottom:12px' }, h('tbody', null, users.map((u) => h('tr', null, h('td', null, u.email),
+        h('td', null, u.is_admin ? h('span', { class: 'badge plain' }, 'admin') : u.suspended ? h('span', { class: 'badge s-failed' }, 'suspended') : !u.verified ? h('span', { class: 'badge plain' }, 'unconfirmed') : ''),
+        h('td', { class: 'right' }, u.id === ME.id ? null : h('div', { class: 'row', style: 'justify-content:flex-end;gap:6px' },
+          u.is_admin ? null : h('button', { class: 'small', onclick: busy(null, async () => {
+            if (!u.suspended && !(await confirmDialog('Suspend user', 'Sign ' + u.email + ' out, keep them out and stop their apps?', 'Suspend', true))) return;
+            await api('PUT', '/api/users/' + u.id + '/suspended', { suspended: !u.suspended }); route();
+          }) }, u.suspended ? 'Let in again' : 'Suspend'),
+          h('button', { class: 'small danger', onclick: busy(null, async () => {
+            if (!(await confirmDialog('Remove user', 'Remove ' + u.email + '?', 'Remove', true))) return;
+            await api('DELETE', '/api/users/' + u.id); route();
+          }) }, 'Remove'))))))),
       h('button', { onclick: () => {
         const email = h('input', { type: 'email', autocomplete: 'off' });
         const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: '8 to 72 characters' });
@@ -1753,8 +1895,8 @@ async function route() {
     } catch (e) { /* offline: the sign-in form says so when used */ }
     if (!nav.alive()) return;
   }
-  if (!ME) return authPage(STATE.needs_setup);
-  if (hash === '/login') { location.hash = '#/'; return; }
+  if (!ME) return signedOutPage(hash);
+  if (hash === '/login' || hash === '/signup' || hash.startsWith('/verify/')) { location.hash = '#/'; return; }
   if (!updatesAsked) {
     updatesAsked = true;
     api('GET', '/api/updates').then(showUpdateDot, () => { /* no dot then */ });
@@ -1768,7 +1910,9 @@ async function route() {
       case 'new': return await newResourcePage(nav, parts[1]);
       case 'r': return await resourcePage(nav, parts[1], parts[2]);
       case 'd': return await deploymentPage(nav, parts[1]);
-      case 'servers': return parts[1] ? await serverPage(nav, parts[1]) : await serversPage(nav);
+      case 'servers':
+        if (!ME.is_admin) { location.hash = '#/'; return; } // servers are for administrators
+        return parts[1] ? await serverPage(nav, parts[1]) : await serversPage(nav);
       case 'keys': return await keysPage(nav);
       case 'settings': return await settingsPage(nav);
       case 'changelog': return await changelogPage(nav);

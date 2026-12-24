@@ -190,17 +190,8 @@ func (vw *viewer) view(res *store.Resource, detail bool) resourceView {
 	return v
 }
 
-func (s *Server) resourceFromPath(w http.ResponseWriter, r *http.Request) *store.Resource {
-	res, err := s.Store.ResourceByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
-		return nil
-	}
-	return res
-}
-
 func (s *Server) listResources(w http.ResponseWriter, r *http.Request, u *store.User) {
-	rs, err := s.Store.AllResources()
+	rs, err := s.ownedResources(u)
 	if err != nil {
 		fail(w, err)
 		return
@@ -214,7 +205,7 @@ func (s *Server) listResources(w http.ResponseWriter, r *http.Request, u *store.
 }
 
 func (s *Server) getResource(w http.ResponseWriter, r *http.Request, u *store.User) {
-	if res := s.resourceFromPath(w, r); res != nil {
+	if res := s.resourceFromPath(w, r, u); res != nil {
 		writeJSON(w, 200, s.viewer(r).view(res, true))
 	}
 }
@@ -256,20 +247,20 @@ func repoName(gitURL, image string) string {
 	return src
 }
 
-func (s *Server) checkGitKey(c *docker.AppConfig) error {
+// checkGitKey makes sure the deploy key an application names exists and is one u may use.
+func (s *Server) checkGitKey(c *docker.AppConfig, u *store.User) error {
 	if c.GitKeyID == nil {
 		return nil
 	}
-	if _, err := s.Store.KeyByID(*c.GitKeyID); err != nil {
+	if k, err := s.Store.KeyByID(*c.GitKeyID); err != nil || !owns(u, k.OwnerID) {
 		return errors.New("the selected deploy key no longer exists")
 	}
 	return nil
 }
 
 func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store.User) {
-	env, err := s.Store.EnvironmentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	env := s.environmentFromPath(w, r, u)
+	if env == nil {
 		return
 	}
 	var b createResourceBody
@@ -278,8 +269,9 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		return
 	}
 	var sv *store.Server
+	var err error
 	if b.ServerUUID != "" {
-		if sv, err = s.Store.ServerByUUID(b.ServerUUID); err != nil {
+		if sv, err = s.Store.ServerByUUID(b.ServerUUID); err != nil || !mayDeployTo(u, sv) {
 			writeErr(w, 400, "the selected server no longer exists")
 			return
 		}
@@ -319,7 +311,7 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		if json.Unmarshal(b.Config, &asked); asked.AutoDeploy == nil {
 			c.AutoDeploy = true
 		}
-		if err := s.checkGitKey(c); err != nil {
+		if err := s.checkGitKey(c, u); err != nil {
 			fail(w, err)
 			return
 		}
@@ -428,7 +420,15 @@ func (s *Server) createResource(w http.ResponseWriter, r *http.Request, u *store
 		fail(w, err)
 		return
 	}
-	if err := s.domainConflict(domains, sv.ID, 0); err != nil {
+	if err := s.memberRules(u, config); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.underQuota(u); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.checkDomains(u, domains, sv.ID, 0); err != nil {
 		fail(w, err)
 		return
 	}
@@ -473,7 +473,7 @@ func mergeConfig(stored, submitted json.RawMessage, into any) error {
 }
 
 func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -531,7 +531,7 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 				fail(w, err)
 				return
 			}
-			if err := s.checkGitKey(c); err != nil {
+			if err := s.checkGitKey(c, u); err != nil {
 				fail(w, err)
 				return
 			}
@@ -604,7 +604,11 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 			}
 			config, domains = c, c.Domains
 		}
-		if err := s.domainConflict(domains, sv.ID, res.ID); err != nil {
+		if err := s.memberRules(u, config); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := s.checkDomains(u, domains, sv.ID, res.ID); err != nil {
 			fail(w, err)
 			return
 		}
@@ -628,7 +632,7 @@ func (s *Server) updateResource(w http.ResponseWriter, r *http.Request, u *store
 }
 
 func (s *Server) deleteResource(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -671,7 +675,7 @@ func (s *Server) deleteResource(w http.ResponseWriter, r *http.Request, u *store
 var reCommit = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 
 func (s *Server) deployResource(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -697,7 +701,7 @@ func (s *Server) deployResource(w http.ResponseWriter, r *http.Request, u *store
 }
 
 func (s *Server) resourceAction(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -732,7 +736,7 @@ func (s *Server) resourceAction(w http.ResponseWriter, r *http.Request, u *store
 }
 
 func (s *Server) resourceLogs(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -751,7 +755,7 @@ const (
 )
 
 func (s *Server) getEnv(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -764,7 +768,7 @@ func (s *Server) getEnv(w http.ResponseWriter, r *http.Request, u *store.User) {
 }
 
 func (s *Server) putEnv(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -813,7 +817,7 @@ func (s *Server) putEnv(w http.ResponseWriter, r *http.Request, u *store.User) {
 // ---------------- deployments ----------------
 
 func (s *Server) listDeployments(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -870,9 +874,8 @@ type listedDeployment struct {
 // only the log text added since then is sent, which is how the dashboard follows a running one.
 func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request, u *store.User) {
 	// the status is read before the log: an answer that says "finished" then also has the last lines
-	d, err := s.Store.DeploymentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	d, res := s.deploymentFromPath(w, r, u)
+	if d == nil {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
@@ -889,16 +892,13 @@ func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request, u *store.
 		Logs      string `json:"logs"`
 		LogCursor int64  `json:"log_cursor"`
 	}{deploymentView{Deployment: *d}, logs, cursor}
-	if res, err := s.Store.ResourceByID(d.ResourceID); err == nil {
-		out.ResourceName, out.ResourceUUID = res.Name, res.UUID
-	}
+	out.ResourceName, out.ResourceUUID = res.Name, res.UUID
 	writeJSON(w, 200, out)
 }
 
 func (s *Server) cancelDeployment(w http.ResponseWriter, r *http.Request, u *store.User) {
-	d, err := s.Store.DeploymentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	d, _ := s.deploymentFromPath(w, r, u)
+	if d == nil {
 		return
 	}
 	if !s.Engine.Cancel(d) {
@@ -910,14 +910,8 @@ func (s *Server) cancelDeployment(w http.ResponseWriter, r *http.Request, u *sto
 }
 
 func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, u *store.User) {
-	d, err := s.Store.DeploymentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	res, err := s.Store.ResourceByID(d.ResourceID)
-	if err != nil {
-		fail(w, err)
+	d, res := s.deploymentFromPath(w, r, u)
+	if d == nil {
 		return
 	}
 	if res.Kind != store.KindApp {
@@ -956,7 +950,7 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, u *s
 // ---------------- backups ----------------
 
 func (s *Server) listBackups(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -970,7 +964,7 @@ func (s *Server) listBackups(w http.ResponseWriter, r *http.Request, u *store.Us
 
 // createBackup starts a backup and answers at once; the dashboard watches its status change.
 func (s *Server) createBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
-	res := s.resourceFromPath(w, r)
+	res := s.resourceFromPath(w, r, u)
 	if res == nil {
 		return
 	}
@@ -983,13 +977,18 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request, u *store.U
 	writeJSON(w, 202, b)
 }
 
-func (s *Server) backupFromPath(w http.ResponseWriter, r *http.Request) (*store.Backup, *store.Resource) {
+// backupFromPath finds the backup the path names and its resource, if u may reach them; otherwise
+// it answers.
+func (s *Server) backupFromPath(w http.ResponseWriter, r *http.Request, u *store.User) (*store.Backup, *store.Resource) {
 	b, err := s.Store.BackupByUUID(r.PathValue("uuid"))
 	if err != nil {
 		fail(w, err)
 		return nil, nil
 	}
 	res, err := s.Store.ResourceByID(b.ResourceID)
+	if err == nil && !s.ownsResource(u, res) {
+		err = store.ErrNotFound
+	}
 	if err != nil {
 		fail(w, err)
 		return nil, nil
@@ -998,7 +997,7 @@ func (s *Server) backupFromPath(w http.ResponseWriter, r *http.Request) (*store.
 }
 
 func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
-	b, res := s.backupFromPath(w, r)
+	b, res := s.backupFromPath(w, r, u)
 	if b == nil {
 		return
 	}
@@ -1023,8 +1022,8 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request, u *store.
 
 // openBackup finds the backup that the path names and its file on the server. Without a stream it
 // has answered the request.
-func (s *Server) openBackup(w http.ResponseWriter, r *http.Request) (b *store.Backup, res *store.Resource, stream func(io.Writer) error) {
-	b, res = s.backupFromPath(w, r)
+func (s *Server) openBackup(w http.ResponseWriter, r *http.Request, u *store.User) (b *store.Backup, res *store.Resource, stream func(io.Writer) error) {
+	b, res = s.backupFromPath(w, r, u)
 	if b == nil {
 		return nil, nil, nil
 	}
@@ -1045,7 +1044,7 @@ func (s *Server) openBackup(w http.ResponseWriter, r *http.Request) (b *store.Ba
 }
 
 func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
-	b, res, stream := s.openBackup(w, r)
+	b, res, stream := s.openBackup(w, r, u)
 	if stream == nil {
 		return
 	}
@@ -1066,7 +1065,7 @@ func (s *Server) downloadBackup(w http.ResponseWriter, r *http.Request, u *store
 }
 
 func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request, u *store.User) {
-	b, res := s.backupFromPath(w, r)
+	b, res := s.backupFromPath(w, r, u)
 	if b == nil {
 		return
 	}

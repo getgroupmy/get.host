@@ -7,6 +7,28 @@ A new version is published by adding its section here, above the previous one, a
 Linux and publishes the release on GitHub, with this section as its notes. Installations then find it on
 their Changelog page and, where that is switched on, install it themselves.
 
+## [Unreleased]
+
+### Added
+
+- Accounts own what they create. A member sees and changes only its own projects (with their
+  applications, databases, deployments and backups), deploy keys and activity, and deploys only to this
+  machine; administrators see everything, with the owner shown on each project. Servers are managed by
+  administrators only. Projects and keys from before belong to the first administrator.
+- What a member deploys stays inside its containers: each member's resources are on networks of their
+  own, out of reach of other accounts' containers; no ports or folders of the server, no
+  `host.docker.internal`, no compose files of their own; repositories from GitHub, GitLab, Bitbucket or
+  Codeberg and images from registries on the internet; addresses under the wildcard domain; memory and
+  CPUs within limits an administrator sets in Settings, and at most 512 processes.
+- Open sign-up, off by default: signed-out visitors see a landing page and can make an account, which
+  works once its address is confirmed through a link GET.host emails (any SMTP service). Cloudflare
+  Turnstile keeps scripts out, each address may sign up a few times an hour, and each member may have a
+  set number of resources. Administrators can suspend an account: signed out, kept out, its apps
+  stopped.
+- `scripts/member-firewall.sh install` (Linux): firewall rules that keep members' containers off the
+  local network, VPNs, cloud metadata and the server itself, applied at every boot and Docker start.
+  Members' networks now have host interfaces named `ghm<id>` and `ghmi<id>`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

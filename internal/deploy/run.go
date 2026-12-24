@@ -37,6 +37,7 @@ type run struct {
 	work string // scratch directory of this deployment, removed when it ends
 	// when the helper image could last be pulled (see asker)
 	helperPull time.Time
+	place      Placement // networks and limits of the resource's containers
 }
 
 // areaDir returns <base>/<area>/<name> and refuses anything that could point elsewhere: these
@@ -88,8 +89,16 @@ func (r *run) vars() (runtime, build map[string]string, err error) {
 	return
 }
 
+// pidsLimit is the cap on the processes of each container of the resource (0: none).
+func (r *run) pidsLimit() int {
+	if r.place.Member {
+		return MemberPids
+	}
+	return 0
+}
+
 func (r *run) ensureNetwork(ctx context.Context) error {
-	if out, err := r.ex.Output(ctx, docker.EnsureNetworks()); err != nil {
+	if out, err := r.ex.Output(ctx, docker.EnsureNetworks(r.place.Nets)); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -677,7 +686,7 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 	// name existed: those never get the name, and are removed with the rest at the end.
 	var live []string
 	for _, id := range runningIDs {
-		if out, err := r.ex.Output(ctx, docker.OnNetwork(docker.IngressNetwork, q(id))); err == nil && out == "yes" {
+		if out, err := r.ex.Output(ctx, docker.OnNetwork(r.place.Nets.Ingress, q(id))); err == nil && out == "yes" {
 			live = append(live, id)
 		}
 	}
@@ -736,7 +745,8 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 		Name: newName, Alias: name, Image: image, EnvFile: envPath, EnvFiles: valueFiles,
 		Labels: labels, Ports: cfg.PortMappings, Volumes: vols,
 		Memory: cfg.MemoryLimit, CPUs: cfg.CPULimit, Platform: cfg.Platform,
-		Init: imageLabels[docker.LabelInit] == "1", HostGateway: true, LogRotation: r.logRotation(ctx),
+		Init: imageLabels[docker.LabelInit] == "1", HostGateway: !r.place.Member, LogRotation: r.logRotation(ctx),
+		Nets: r.place.Nets, PidsLimit: r.pidsLimit(),
 	}
 	if !sideBySide {
 		spec.Live = docker.LiveAlias(r.r.UUID)
@@ -814,7 +824,7 @@ func (r *run) rollout(ctx context.Context, cfg *docker.AppConfig, image string, 
 	}
 
 	if sideBySide {
-		if err := r.quiet(ctx, docker.GoLive(r.r.UUID, newName), r.log); err != nil {
+		if err := r.quiet(ctx, docker.GoLive(r.place.Nets, r.r.UUID, newName), r.log); err != nil {
 			removeNew()
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1142,7 +1152,7 @@ func (r *run) asker(ctx context.Context, trial string) (func(question string) st
 	}
 	if r.quiet(ctx, helper, nil) == nil {
 		// tried as well: a Docker that cannot start a container from it must not be asked for minutes
-		fromHelper := fmt.Sprintf("docker run --rm --network %s %s %s sh -c ", docker.Network, docker.LocalNames, docker.HelperImage)
+		fromHelper := fmt.Sprintf("docker run --rm --network %s %s %s sh -c ", r.place.Nets.Shared, docker.LocalNames, docker.HelperImage)
 		if yes, _ := r.put(ctx, fromHelper+yesOrNo("true")); yes {
 			return func(question string) string { return fromHelper + yesOrNo(question) }, nil
 		}
@@ -1711,7 +1721,7 @@ func (r *run) composeProject(ctx context.Context, c composeSpec) error {
 		if main == "" || !model.RoutableMain(main) {
 			return nil
 		}
-		if err := r.quiet(ctx, docker.AttachMain(r.r.UUID, main), r.log); err != nil {
+		if err := r.quiet(ctx, docker.AttachMain(r.place.Nets, r.r.UUID, main), r.log); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1876,7 +1886,7 @@ const composeOneOff = "com.docker.compose.oneoff"
 // application runs on the proxy's network — the containers of the service that had the address (it
 // may be another one than now), or the single container that the application ran as until now.
 func (r *run) composeAnswered(ctx context.Context) bool {
-	out, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -q --filter label=%s=%s --filter network=%s", docker.LabelResource, r.r.UUID, docker.IngressNetwork))
+	out, err := r.ex.Output(ctx, fmt.Sprintf("docker ps -q --filter label=%s=%s --filter network=%s", docker.LabelResource, r.r.UUID, r.place.Nets.Ingress))
 	ids := strings.Fields(out)
 	if err != nil || len(ids) == 0 {
 		return false
@@ -2260,7 +2270,7 @@ func (r *run) database(ctx context.Context) error {
 		defer cancel()
 		r.ex.Run(c, "rm -f "+q(envPath), nil)
 	}()
-	cmd, err := docker.DatabaseRun(r.r.UUID, cfg, envPath, r.logRotation(ctx))
+	cmd, err := docker.DatabaseRun(r.r.UUID, cfg, envPath, r.logRotation(ctx), r.place.Nets, r.pidsLimit())
 	if err != nil {
 		return err
 	}

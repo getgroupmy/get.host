@@ -247,6 +247,34 @@ func (e *Engine) settleInterrupted(d *store.Deployment) {
 	})
 }
 
+// Placement is where a resource's containers go and what they may reach.
+type Placement struct {
+	Nets docker.Networks
+	// Member: the resource belongs to an account that is not an administrator. Its containers are on
+	// that account's networks only, are not told the address of the host (host.docker.internal),
+	// and run at most MemberPids processes.
+	Member bool
+}
+
+// MemberPids caps the processes of each container of a member: a fork bomb stays in its container.
+const MemberPids = 512
+
+// Placement finds where the containers of a resource go, from the account its project belongs to.
+// A resource whose owner cannot be read is treated as a member's: the cautious way.
+func (e *Engine) Placement(r *store.Resource) Placement {
+	owner, err := e.Store.EnvironmentOwner(r.EnvironmentID)
+	if err != nil {
+		return Placement{Nets: docker.MemberNetworks(0), Member: true}
+	}
+	if owner == 0 { // for administrators only
+		return Placement{Nets: docker.DefaultNetworks}
+	}
+	if u, err := e.Store.UserByID(owner); err == nil && u.IsAdmin {
+		return Placement{Nets: docker.DefaultNetworks}
+	}
+	return Placement{Nets: docker.MemberNetworks(owner), Member: true}
+}
+
 func (e *Engine) settle(ctx context.Context, r *store.Resource, d *store.Deployment) error {
 	ex, _, err := e.ExecutorForResource(r)
 	if err != nil {
@@ -254,7 +282,7 @@ func (e *Engine) settle(ctx context.Context, r *store.Resource, d *store.Deploym
 	}
 	ctx, cancel := context.WithTimeout(ctx, undoWatch+2*time.Minute)
 	defer cancel()
-	s := &settler{ctx: ctx, ex: ex, e: e, d: d,
+	s := &settler{ctx: ctx, ex: ex, e: e, d: d, nets: e.Placement(r).Nets,
 		// Containers of application rollouts carry the deployment label; compose projects do not,
 		// and are left alone.
 		ofApp: fmt.Sprintf("--filter label=%s=%s --filter label=%s", docker.LabelResource, r.UUID, docker.LabelDeploy),
@@ -286,7 +314,7 @@ func (e *Engine) settleDatabase(ctx context.Context, r *store.Resource, d *store
 	}
 	ctx, cancel := context.WithTimeout(ctx, dbWatch+2*time.Minute)
 	defer cancel()
-	s := &settler{ctx: ctx, ex: ex, e: e, d: d}
+	s := &settler{ctx: ctx, ex: ex, e: e, d: d, nets: e.Placement(r).Nets}
 	name := docker.ContainerName(r.UUID)
 	verified := d.Phase == store.PhaseSwitched
 	if verified {
@@ -339,7 +367,8 @@ type settler struct {
 	ex         executor.Executor
 	e          *Engine
 	d          *store.Deployment
-	ofApp, own string // docker ps filters: the application's containers, and those of the deployment
+	nets       docker.Networks // of the resource
+	ofApp, own string          // docker ps filters: the application's containers, and those of the deployment
 	said       map[string]bool
 }
 
@@ -410,7 +439,7 @@ func (s *settler) finish() error {
 // had stays (the first deployment).
 func (s *settler) undo() error {
 	// Containers on the ingress network have answered for the application, or do.
-	const answered = " --filter network=" + docker.IngressNetwork
+	answered := " --filter network=" + s.nets.Ingress
 	for waited := time.Duration(0); ; waited += undoStep {
 		own, err := s.list(s.own)
 		if err != nil {
@@ -773,7 +802,7 @@ func (e *Engine) execute(ctx context.Context, r *store.Resource, d *store.Deploy
 		return err
 	}
 	lw.Logf("Target server: %s (%s)", sv.Name, sv.Host)
-	run := &run{e: e, ex: ex, sv: sv, r: r, d: d, log: lw}
+	run := &run{e: e, ex: ex, sv: sv, r: r, d: d, log: lw, place: e.Placement(r)}
 	run.base = ex.BaseDir()
 	run.work, err = areaDir(run.base, "builds", d.UUID)
 	if err != nil {

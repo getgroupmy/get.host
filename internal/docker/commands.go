@@ -97,18 +97,74 @@ func PrivateDir(dir string) string {
 // resource. It exists on the ingress network only.
 func LiveAlias(uuid string) string { return ContainerName(uuid) + "-live" }
 
+// Networks are where the containers of a resource are: Shared, where they reach each other by name,
+// and Ingress, where the proxy reaches them.
+type Networks struct{ Shared, Ingress string }
+
+// DefaultNetworks are those of administrators' resources.
+var DefaultNetworks = Networks{Network, IngressNetwork}
+
+// MemberNetworks are an account's own: the containers of a member's resources are on these only,
+// so they reach neither another account's containers nor those of administrators. The proxy joins
+// every member's ingress network.
+func MemberNetworks(owner int64) Networks {
+	return Networks{fmt.Sprintf("gethost-m%d", owner), fmt.Sprintf("%s%d", MemberIngressPrefix, owner)}
+}
+
+// MemberBridgePrefix starts the name of the host's network interface of every member network
+// (ghm<id>, ghmi<id>), so a firewall can tell members' traffic apart (scripts/member-firewall.sh).
+const MemberBridgePrefix = "ghm"
+
+// bridgeName is the host's interface of a member network, or "" for any other network.
+func bridgeName(network string) string {
+	if rest, ok := strings.CutPrefix(network, MemberIngressPrefix); ok {
+		return MemberBridgePrefix + "i" + rest
+	}
+	if rest, ok := strings.CutPrefix(network, "gethost-m"); ok {
+		return MemberBridgePrefix + rest
+	}
+	return ""
+}
+
+func (n Networks) orDefault() Networks {
+	if n.Shared == "" || n.Ingress == "" {
+		return DefaultNetworks
+	}
+	return n
+}
+
 // ensureNetwork creates a bridge network if it is missing. Losing the race against another
 // deployment that creates it at the same moment is fine as long as the network exists afterwards.
 func ensureNetwork(name string) string {
-	return fmt.Sprintf(`{ docker network inspect %[1]s >/dev/null 2>&1 || e=$(docker network create %[1]s 2>&1 >/dev/null) || docker network inspect %[1]s >/dev/null 2>&1 || { echo "$e" >&2; false; }; }`, name)
+	create := name
+	if b := bridgeName(name); b != "" {
+		create = "-o com.docker.network.bridge.name=" + b + " " + name
+	}
+	return fmt.Sprintf(`{ docker network inspect %[1]s >/dev/null 2>&1 || e=$(docker network create %[2]s 2>&1 >/dev/null) || docker network inspect %[1]s >/dev/null 2>&1 || { echo "$e" >&2; false; }; }`, name, create)
 }
 
-// EnsureNetworks creates the shared network and the ingress network if missing, and connects a
-// running proxy to the ingress network (one started by an earlier version of GET.host is not on it).
-func EnsureNetworks() string {
-	return ensureNetwork(Network) + " && " + ensureNetwork(IngressNetwork) + " && " +
-		fmt.Sprintf(`{ ! docker inspect %[1]s >/dev/null 2>&1 || [ "$(%[2]s)" = yes ] || docker network connect %[3]s %[1]s; }`,
-			ProxyContainer, OnNetwork(IngressNetwork, ProxyContainer), IngressNetwork)
+// EnsureNetworks creates the shared network and the ingress network if missing, and the networks n
+// of a resource (zero: those two), and connects a running proxy to their ingress network (one
+// started by an earlier version of GET.host is not on it).
+func EnsureNetworks(n Networks) string {
+	n = n.orDefault()
+	cmd := ensureNetwork(Network) + " && " + ensureNetwork(IngressNetwork)
+	if n != DefaultNetworks {
+		cmd += " && " + ensureNetwork(n.Shared) + " && " + ensureNetwork(n.Ingress)
+	}
+	return cmd + " && " + proxyOn(n.Ingress)
+}
+
+// proxyOn connects a running proxy to an ingress network it is not on.
+func proxyOn(ingress string) string {
+	return fmt.Sprintf(`{ ! docker inspect %[1]s >/dev/null 2>&1 || [ "$(%[2]s)" = yes ] || docker network connect %[3]s %[1]s; }`,
+		ProxyContainer, OnNetwork(ingress, ProxyContainer), ingress)
+}
+
+// proxyOnMemberNetworks connects the proxy to every member's ingress network.
+func proxyOnMemberNetworks() string {
+	return fmt.Sprintf(`for n in $(docker network ls --format '{{.Name}}'); do case "$n" in %s[0-9]*) %s ;; esac; done`,
+		MemberIngressPrefix, proxyOn(`"$n"`))
 }
 
 // OnNetwork prints "yes" if a container is attached to a network. The container is passed to the
@@ -117,11 +173,12 @@ func OnNetwork(network, container string) string {
 	return fmt.Sprintf(`docker inspect -f '{{if index .NetworkSettings.Networks "%s"}}yes{{end}}' %s 2>/dev/null`, network, container)
 }
 
-// GoLive puts a container behind its resource's live name, so the proxy sends it requests. Running
-// it again for the same container changes nothing.
-func GoLive(uuid, container string) string {
+// GoLive puts a container behind its resource's live name on the ingress network n, so the proxy
+// sends it requests. Running it again for the same container changes nothing.
+func GoLive(n Networks, uuid, container string) string {
+	n = n.orDefault()
 	return fmt.Sprintf(`[ "$(%s)" = yes ] || docker network connect --alias %s %s %s`,
-		OnNetwork(IngressNetwork, q(container)), q(LiveAlias(uuid)), IngressNetwork, q(container))
+		OnNetwork(n.Ingress, q(container)), q(LiveAlias(uuid)), n.Ingress, q(container))
 }
 
 // LocalNames makes a container ask only Docker for names without a dot (docker run flags).
@@ -225,11 +282,12 @@ func StartProxy(o ProxyOptions) string {
 	// network on which it finds the applications.
 	return strings.Join([]string{
 		"{ docker rm -f " + ProxyContainer + " >/dev/null 2>&1 || true; }",
-		EnsureNetworks(),
+		EnsureNetworks(Networks{}),
 		"mkdir -p " + q(o.DynamicDir),
 		": > " + q(path.Join(o.DynamicDir, mountProbe)),
 		strings.Join(args, " ") + " >/dev/null",
 		"docker network connect " + IngressNetwork + " " + ProxyContainer,
+		proxyOnMemberNetworks(),
 		"docker start " + ProxyContainer,
 	}, " && ")
 }
@@ -338,6 +396,10 @@ type RunSpec struct {
 	// it empty for a container that must prove itself first (see GoLive) or that the proxy never
 	// reaches.
 	Live string
+	// Nets are the networks of the container (zero: DefaultNetworks).
+	Nets Networks
+	// PidsLimit caps the processes of the container (0: no cap).
+	PidsLimit int
 }
 
 func (r RunSpec) Command() string {
@@ -345,7 +407,11 @@ func (r RunSpec) Command() string {
 	if r.Live != "" {
 		verb = "docker create"
 	}
-	parts := []string{verb, "--name " + q(r.Name), "--network " + Network, "--restart unless-stopped"}
+	nets := r.Nets.orDefault()
+	parts := []string{verb, "--name " + q(r.Name), "--network " + nets.Shared, "--restart unless-stopped"}
+	if r.PidsLimit > 0 {
+		parts = append(parts, fmt.Sprintf("--pids-limit %d", r.PidsLimit))
+	}
 	if r.Alias != "" {
 		parts = append(parts, "--network-alias "+q(r.Alias))
 	}
@@ -424,7 +490,7 @@ func (r RunSpec) Command() string {
 	if r.Live != "" {
 		// Created, connected, then started: the proxy routes by the labels of running containers, and
 		// the name those labels point at must resolve from the moment the container runs.
-		cmd += " >/dev/null && docker network connect --alias " + q(r.Live) + " " + IngressNetwork + " " + q(r.Name) +
+		cmd += " >/dev/null && docker network connect --alias " + q(r.Live) + " " + nets.Ingress + " " + q(r.Name) +
 			" && docker start " + q(r.Name)
 	}
 	return cmd
@@ -591,7 +657,7 @@ func databaseHealth(engine string) *Health {
 }
 
 // DatabaseRun builds the docker run command for a database resource. envFile holds DatabaseEnv.
-func DatabaseRun(uuid string, c *DatabaseConfig, envFile string, logRotation bool) (string, error) {
+func DatabaseRun(uuid string, c *DatabaseConfig, envFile string, logRotation bool, nets Networks, pidsLimit int) (string, error) {
 	e, ok := EngineByID(c.Engine)
 	if !ok {
 		return "", fmt.Errorf("unknown engine %q", c.Engine)
@@ -606,6 +672,8 @@ func DatabaseRun(uuid string, c *DatabaseConfig, envFile string, logRotation boo
 		StopTimeout: 60, // give the database time to flush and shut down cleanly
 		LogRotation: logRotation,
 		Health:      databaseHealth(e.ID),
+		Nets:        nets,
+		PidsLimit:   pidsLimit,
 	}
 	if spec.Image == "" {
 		spec.Image = e.DefaultImage

@@ -15,6 +15,16 @@ type User struct {
 	PasswordHash string    `json:"-"`
 	IsAdmin      bool      `json:"is_admin"`
 	CreatedAt    time.Time `json:"created_at"`
+	// Verified: the account's email address is confirmed (always, for accounts an administrator made).
+	Verified bool `json:"verified"`
+	// Suspended: an administrator has shut the account out.
+	Suspended bool `json:"suspended"`
+}
+
+const userCols = `id,email,password_hash,is_admin,created_at,verified,suspended`
+
+func scanUserRow(sc interface{ Scan(...any) error }, u *User) error {
+	return sc.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt, &u.Verified, &u.Suspended)
 }
 
 func (s *Store) CountUsers() int {
@@ -37,7 +47,7 @@ func (s *Store) CreateUser(email, hash string, admin bool) (*User, error) {
 
 func (s *Store) scanUser(row *sql.Row) (*User, error) {
 	u := &User{}
-	if err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt); err != nil {
+	if err := scanUserRow(row, u); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -47,15 +57,15 @@ func (s *Store) scanUser(row *sql.Row) (*User, error) {
 }
 
 func (s *Store) UserByID(id int64) (*User, error) {
-	return s.scanUser(s.DB.QueryRow(`SELECT id,email,password_hash,is_admin,created_at FROM users WHERE id=?`, id))
+	return s.scanUser(s.DB.QueryRow(`SELECT `+userCols+` FROM users WHERE id=?`, id))
 }
 
 func (s *Store) UserByEmail(email string) (*User, error) {
-	return s.scanUser(s.DB.QueryRow(`SELECT id,email,password_hash,is_admin,created_at FROM users WHERE email=?`, email))
+	return s.scanUser(s.DB.QueryRow(`SELECT `+userCols+` FROM users WHERE email=?`, email))
 }
 
 func (s *Store) Users() ([]User, error) {
-	rows, err := s.DB.Query(`SELECT id,email,password_hash,is_admin,created_at FROM users ORDER BY id`)
+	rows, err := s.DB.Query(`SELECT ` + userCols + ` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -63,12 +73,67 @@ func (s *Store) Users() ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt); err != nil {
+		if err := scanUserRow(rows, &u); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// CreateSignedUpUser makes the account of someone who signed up: a member, not yet confirmed.
+func (s *Store) CreateSignedUpUser(email, hash string) (*User, error) {
+	res, err := s.DB.Exec(`INSERT INTO users(email,password_hash,is_admin,created_at,verified) VALUES(?,?,0,?,0)`, email, hash, now())
+	if err != nil {
+		if isUnique(err) {
+			return nil, errors.New("a user with that email already exists")
+		}
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.UserByID(id)
+}
+
+func (s *Store) SetVerified(id int64) error {
+	_, err := s.DB.Exec(`UPDATE users SET verified=1 WHERE id=?`, id)
+	return err
+}
+
+// SetSuspended shuts an account out, or lets it in again. Shutting it out ends its sessions.
+func (s *Store) SetSuspended(id int64, suspended bool) error {
+	if _, err := s.DB.Exec(`UPDATE users SET suspended=? WHERE id=?`, suspended, id); err != nil {
+		return err
+	}
+	if suspended {
+		_, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+		return err
+	}
+	return nil
+}
+
+// CreateEmailToken stores a one-time token for a link sent to an account's address. Only its hash
+// is kept; tokens of the same purpose sent before stop working.
+func (s *Store) CreateEmailToken(userID int64, purpose, tokenHash string, ttl time.Duration) error {
+	if _, err := s.DB.Exec(`DELETE FROM email_tokens WHERE user_id=? AND purpose=?`, userID, purpose); err != nil {
+		return err
+	}
+	_, err := s.DB.Exec(`INSERT INTO email_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)`, tokenHash, userID, purpose, now().Add(ttl))
+	return err
+}
+
+// UseEmailToken returns the account a token was sent to, once: the token is gone afterwards.
+func (s *Store) UseEmailToken(purpose, tokenHash string) (int64, error) {
+	var uid int64
+	var exp time.Time
+	err := s.DB.QueryRow(`SELECT user_id, expires_at FROM email_tokens WHERE token_hash=? AND purpose=?`, tokenHash, purpose).Scan(&uid, &exp)
+	if err != nil {
+		return 0, ErrNotFound
+	}
+	s.DB.Exec(`DELETE FROM email_tokens WHERE token_hash=?`, tokenHash)
+	if now().After(exp) {
+		return 0, ErrNotFound
+	}
+	return uid, nil
 }
 
 func (s *Store) DeleteUser(id int64) error {
@@ -167,25 +232,26 @@ func (s *Store) DeleteAPIToken(userID, id int64) error {
 type Key struct {
 	ID         int64     `json:"id"`
 	UUID       string    `json:"uuid"`
+	OwnerID    int64     `json:"owner_id"` // the account it belongs to (0: administrators only)
 	Name       string    `json:"name"`
 	PrivateKey string    `json:"-"`
 	PublicKey  string    `json:"public_key"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-func (s *Store) CreateKey(name, priv, pub string) (*Key, error) {
+func (s *Store) CreateKey(ownerID int64, name, priv, pub string) (*Key, error) {
 	u := NewUUID()
-	if _, err := s.DB.Exec(`INSERT INTO keys(uuid,name,private_key,public_key,created_at) VALUES(?,?,?,?,?)`, u, name, priv, pub, now()); err != nil {
+	if _, err := s.DB.Exec(`INSERT INTO keys(uuid,owner_id,name,private_key,public_key,created_at) VALUES(?,?,?,?,?,?)`, u, ownerID, name, priv, pub, now()); err != nil {
 		return nil, err
 	}
 	return s.KeyByUUID(u)
 }
 
-const keyCols = `id,uuid,name,private_key,public_key,created_at`
+const keyCols = `id,uuid,owner_id,name,private_key,public_key,created_at`
 
 func scanKey(sc interface{ Scan(...any) error }) (*Key, error) {
 	k := &Key{}
-	if err := sc.Scan(&k.ID, &k.UUID, &k.Name, &k.PrivateKey, &k.PublicKey, &k.CreatedAt); err != nil {
+	if err := sc.Scan(&k.ID, &k.UUID, &k.OwnerID, &k.Name, &k.PrivateKey, &k.PublicKey, &k.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -358,6 +424,7 @@ func (s *Store) DeleteServer(id int64) error {
 type Project struct {
 	ID           int64         `json:"id"`
 	UUID         string        `json:"uuid"`
+	OwnerID      int64         `json:"owner_id"` // the account it belongs to (0: administrators only)
 	Name         string        `json:"name"`
 	Description  string        `json:"description"`
 	CreatedAt    time.Time     `json:"created_at"`
@@ -372,9 +439,9 @@ type Environment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func (s *Store) CreateProject(name, desc string) (*Project, error) {
+func (s *Store) CreateProject(ownerID int64, name, desc string) (*Project, error) {
 	u := NewUUID()
-	res, err := s.DB.Exec(`INSERT INTO projects(uuid,name,description,created_at) VALUES(?,?,?,?)`, u, name, desc, now())
+	res, err := s.DB.Exec(`INSERT INTO projects(uuid,owner_id,name,description,created_at) VALUES(?,?,?,?,?)`, u, ownerID, name, desc, now())
 	if err != nil {
 		return nil, err
 	}
@@ -392,8 +459,8 @@ func (s *Store) UpdateProject(p *Project) error {
 
 func (s *Store) ProjectByUUID(u string) (*Project, error) {
 	p := &Project{}
-	if err := s.DB.QueryRow(`SELECT id,uuid,name,description,created_at FROM projects WHERE uuid=?`, u).
-		Scan(&p.ID, &p.UUID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
+	if err := s.DB.QueryRow(`SELECT id,uuid,owner_id,name,description,created_at FROM projects WHERE uuid=?`, u).
+		Scan(&p.ID, &p.UUID, &p.OwnerID, &p.Name, &p.Description, &p.CreatedAt); err != nil {
 		return nil, ErrNotFound
 	}
 	envs, err := s.Environments(p.ID)
@@ -430,6 +497,25 @@ func (s *Store) Projects() ([]Project, error) {
 		out = append(out, *p)
 	}
 	return out, nil
+}
+
+// EnvironmentOwner returns the account that the project of an environment belongs to.
+func (s *Store) EnvironmentOwner(envID int64) (int64, error) {
+	var owner int64
+	err := s.DB.QueryRow(`SELECT p.owner_id FROM environments e JOIN projects p ON p.id = e.project_id WHERE e.id=?`, envID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return owner, err
+}
+
+// Owned counts the projects and deploy keys that belong to an account.
+func (s *Store) Owned(userID int64) (projects, keys int, err error) {
+	if err = s.DB.QueryRow(`SELECT COUNT(*) FROM projects WHERE owner_id=?`, userID).Scan(&projects); err != nil {
+		return
+	}
+	err = s.DB.QueryRow(`SELECT COUNT(*) FROM keys WHERE owner_id=?`, userID).Scan(&keys)
+	return
 }
 
 func (s *Store) DeleteProject(id int64) error {

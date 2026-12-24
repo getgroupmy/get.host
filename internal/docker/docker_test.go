@@ -333,7 +333,7 @@ func TestDatabaseCommandsKeepSecretsOffTheCommandLine(t *testing.T) {
 		if err := c.Validate(); err != nil {
 			t.Fatalf("%s: %v", e.ID, err)
 		}
-		run, err := DatabaseRun("u1", c, "/base/databases/u1/x.env", true)
+		run, err := DatabaseRun("u1", c, "/base/databases/u1/x.env", true, Networks{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -806,7 +806,7 @@ func TestStartProxy(t *testing.T) {
 		f := strings.Fields(c)
 		verbs = append(verbs, strings.Join(f[:min(2, len(f))], " "))
 	}
-	want := "rm -f|network inspect|network create|network inspect|network create|inspect gethost-proxy|create --name|network connect|start gethost-proxy"
+	want := "rm -f|network inspect|network create|network inspect|network create|inspect gethost-proxy|create --name|network connect|network ls|start gethost-proxy"
 	if got := strings.Join(verbs, "|"); got != want {
 		t.Errorf("steps:\n got %s\nwant %s", got, want)
 	}
@@ -839,7 +839,7 @@ func called(calls []string, want string) bool {
 }
 
 func TestEnsureNetworks(t *testing.T) {
-	cmd := EnsureNetworks()
+	cmd := EnsureNetworks(Networks{})
 	// everything in place, no proxy on this server
 	calls, out, err := fakeDocker(t, `case "$*" in "inspect gethost-proxy") return 1;; esac`, cmd)
 	if err != nil || len(calls) != 3 || !called(calls, "network inspect gethost") || !called(calls, "network inspect gethost-ingress") {
@@ -873,7 +873,7 @@ func TestEnsureNetworks(t *testing.T) {
 }
 
 func TestGoLive(t *testing.T) {
-	cmd := GoLive("u1", "gh-u1-abc")
+	cmd := GoLive(Networks{}, "u1", "gh-u1-abc")
 	calls, out, err := fakeDocker(t, `:`, cmd)
 	if err != nil || !called(calls, "network connect --alias gh-u1-live gethost-ingress gh-u1-abc") {
 		t.Errorf("%v %q %v", calls, out, err)
@@ -888,7 +888,7 @@ func TestGoLive(t *testing.T) {
 }
 
 func TestAttachMain(t *testing.T) {
-	cmd := AttachMain("u1", "web")
+	cmd := AttachMain(Networks{}, "u1", "web")
 	// two containers of the main service; the first is on the shared network already
 	answer := `case "$*" in "ps -aq"*) echo c1; echo c2;; "inspect -f"*'"gethost"'*' c1') echo yes;; esac`
 	calls, out, err := fakeDocker(t, answer, cmd)
@@ -1375,5 +1375,62 @@ func TestPutBack(t *testing.T) {
 	}
 	if AsideName("u1") != "gh-u1-old" {
 		t.Errorf("AsideName: %s", AsideName("u1"))
+	}
+}
+
+// A member's containers are on networks of their own; the proxy joins each member's ingress network,
+// when the member deploys and whenever the proxy is started anew.
+func TestMemberNetworks(t *testing.T) {
+	n := MemberNetworks(7)
+	if n.Shared != "gethost-m7" || n.Ingress != "gethost-ingress-m7" {
+		t.Fatalf("member networks: %+v", n)
+	}
+	calls, out, err := fakeDocker(t, `case "$*" in "network inspect"*) return 1;; "inspect -f"*) echo;; esac`, EnsureNetworks(n))
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, want := range []string{"network create gethost", "network create gethost-ingress",
+		"network create -o com.docker.network.bridge.name=ghm7 gethost-m7", "network create -o com.docker.network.bridge.name=ghmi7 gethost-ingress-m7",
+		"network connect gethost-ingress-m7 gethost-proxy"} {
+		if !called(calls, want) {
+			t.Errorf("ensuring a member's networks does not %q: %v", want, calls)
+		}
+	}
+	if calls, _, _ := fakeDocker(t, `:`, GoLive(n, "u1", "gh-u1-abc")); !called(calls, "network connect --alias gh-u1-live gethost-ingress-m7 gh-u1-abc") {
+		t.Errorf("a member's container goes live on the member's ingress network: %v", calls)
+	}
+	attach, _, _ := fakeDocker(t, `case "$*" in "ps -aq"*) echo c1;; esac`, AttachMain(n, "u1", "web"))
+	if !called(attach, "network connect --alias gh-u1 gethost-m7 c1") || !called(attach, "network connect --alias gh-u1-live gethost-ingress-m7 c1") {
+		t.Errorf("a member's compose service joins the member's networks: %v", attach)
+	}
+	run := RunSpec{Name: "gh-u1-abc", Image: "nginx", Nets: n, PidsLimit: 512, Live: "gh-u1-live"}.Command()
+	for _, want := range []string{"--network gethost-m7 ", "--pids-limit 512", "network connect --alias 'gh-u1-live' gethost-ingress-m7 'gh-u1-abc'"} {
+		if !strings.Contains(run, want) {
+			t.Errorf("run command lacks %q: %s", want, run)
+		}
+	}
+	if strings.Contains(run, "host-gateway") || strings.Contains(run, "--network gethost ") {
+		t.Errorf("a member's container reaches the host or the shared network: %s", run)
+	}
+	db, err := DatabaseRun("u2", &DatabaseConfig{Engine: "postgresql", Password: "p"}, "/x.env", false, n, 512)
+	if err != nil || !strings.Contains(db, "--network gethost-m7 ") || !strings.Contains(db, "--pids-limit 512") {
+		t.Errorf("a member's database: %v %s", err, db)
+	}
+
+	// a proxy started anew joins every member's ingress network there is
+	dyn := t.TempDir()
+	created := filepath.Join(t.TempDir(), "created")
+	proxy, out, err := fakeDocker(t, `case "$*" in "inspect gethost-proxy") [ -e `+q(created)+` ];; "create --name"*) touch `+q(created)+`;; "network ls"*) echo bridge; echo gethost; echo gethost-ingress; echo gethost-ingress-m7; echo gethost-ingress-m12; echo gethost-m7;; "inspect -f"*) echo;; esac`,
+		StartProxy(ProxyOptions{DynamicDir: dyn}))
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, want := range []string{"network connect gethost-ingress-m7 gethost-proxy", "network connect gethost-ingress-m12 gethost-proxy"} {
+		if !called(proxy, want) {
+			t.Errorf("the proxy does not %q: %v", want, proxy)
+		}
+	}
+	if called(proxy, "network connect gethost-m7 gethost-proxy") {
+		t.Errorf("the proxy joined a member's shared network: %v", proxy)
 	}
 }

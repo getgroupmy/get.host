@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -65,6 +66,10 @@ var settingDefaults = map[string]string{
 	"notify_backup_success": "0", "notify_backup_failed": "1",
 	"notify_resource_down": "1", "notify_server_unreachable": "1", "notify_update": "1",
 	update.SettingMode: update.DefaultMode, update.SettingHour: strconv.Itoa(update.DefaultHour),
+	SettingMemberMemory: defaultMemberMemory, SettingMemberCPU: defaultMemberCPU,
+	SettingSignup: "off", SettingMaxResources: defaultMaxResources,
+	"smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_password": "", "smtp_from": "",
+	"turnstile_site_key": "", "turnstile_secret": "",
 }
 
 func (s *Server) settingsView(u *store.User) map[string]string {
@@ -77,9 +82,17 @@ func (s *Server) settingsView(u *store.User) map[string]string {
 			out[k] = def
 		}
 	}
+	for k := range secretSettings {
+		if out[k] != "" {
+			out[k] = secretMask // written, never read back
+		}
+	}
 	if !u.IsAdmin {
-		// the webhook address is a credential: whoever knows it can post to that channel
-		out["notify_webhook_url"] = ""
+		// the webhook address is a credential: whoever knows it can post to that channel; the mail
+		// server and Turnstile are nobody else's business either
+		for k := range memberHidden {
+			out[k] = ""
+		}
 	}
 	// read-only: the address of this machine on its network, for the wildcard domain hint
 	out["lan_ip"] = ""
@@ -154,6 +167,51 @@ func (s *Server) cleanSetting(k, v string) (string, error) {
 			return "", errors.New("the hour for updates is a number from 0 to 23")
 		}
 		v = strconv.Itoa(n)
+	case SettingMemberMemory:
+		if v == "" {
+			return defaultMemberMemory, nil
+		}
+		if n, ok := bytesOf(v); !ok || n < 6<<20 {
+			return "", errors.New("the memory limit for members looks like 512m or 2g (at least 6m)")
+		}
+	case SettingMemberCPU:
+		if v == "" {
+			return defaultMemberCPU, nil
+		}
+		if n, err := strconv.ParseFloat(v, 64); err != nil || n <= 0 || n > 1024 {
+			return "", errors.New("the CPU limit for members is a number of CPUs such as 0.5 or 2")
+		}
+	case SettingSignup:
+		if v != "off" && v != "open" {
+			return "", errors.New("sign-up is off or open")
+		}
+	case SettingMaxResources:
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1000 {
+			return "", errors.New("the number of resources per member is a number from 0 to 1000")
+		}
+		v = strconv.Itoa(n)
+	case "smtp_host":
+		if v != "" && !reHostname.MatchString(v) {
+			return "", errors.New("the mail server is a host name such as smtp.resend.com")
+		}
+	case "smtp_port":
+		if v == "" {
+			return "587", nil
+		}
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 65535 {
+			return "", errors.New("the mail server's port is a number such as 465 or 587")
+		}
+	case "smtp_user", "smtp_password", "turnstile_site_key", "turnstile_secret":
+		if len(v) > 500 || strings.ContainsAny(v, "\r\n\x00") {
+			return "", errors.New(k + " is too long or has line breaks")
+		}
+	case "smtp_from":
+		if v != "" {
+			if a, err := mail.ParseAddress(v); err != nil || strings.ContainsAny(v, "\r\n") || !validEmail(a.Address) {
+				return "", errors.New("the sender of emails is an address, such as GET.host <noreply@example.com>")
+			}
+		}
 	case "notify_webhook_url":
 		if v != "" {
 			if err := notify.ValidURL(v); err != nil {
@@ -183,12 +241,27 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, u *store.Us
 			writeErr(w, 400, "unknown setting "+k)
 			return
 		}
+		if secretSettings[k] && v == secretMask {
+			continue // shown masked, sent back unchanged
+		}
 		v, err := s.cleanSetting(k, strings.TrimSpace(v))
 		if err != nil {
 			fail(w, err)
 			return
 		}
 		clean[k] = v
+	}
+	after := func(k string) string {
+		if v, changed := clean[k]; changed {
+			return v
+		}
+		return s.Store.Setting(k, settingDefaults[k])
+	}
+	if after(SettingSignup) == "open" {
+		if problem := s.signupProblem(after); problem != "" {
+			writeErr(w, 400, problem)
+			return
+		}
 	}
 	port := func(k string) string {
 		if v, changed := clean[k]; changed {
@@ -245,6 +318,15 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request, u *store.User) {
 		fail(w, err)
 		return
 	}
+	if !u.IsAdmin { // a member sees what they did themselves
+		mine := []store.AuditEntry{}
+		for _, a := range l {
+			if a.UserEmail == u.Email {
+				mine = append(mine, a)
+			}
+		}
+		l = mine
+	}
 	writeJSON(w, 200, l)
 }
 
@@ -257,22 +339,27 @@ func (s *Server) listEngines(w http.ResponseWriter, r *http.Request, u *store.Us
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request, u *store.User) {
-	projects, err := s.Store.Projects()
+	projects, err := s.ownedProjects(u)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	servers, err := s.Store.Servers()
+	servers, err := s.serversFor(u)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	resources, err := s.Store.AllResources()
+	resources, err := s.ownedResources(u)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	deps, err := s.Store.RecentDeployments(15)
+	// a member's deployments are found among the most recent ones of everybody's
+	limit := 15
+	if !u.IsAdmin {
+		limit = 300
+	}
+	deps, err := s.Store.RecentDeployments(limit)
 	if err != nil {
 		fail(w, err)
 		return
@@ -285,11 +372,17 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request, u *store.User)
 	}
 	recent := []deploymentView{}
 	for _, d := range deps {
+		res := byID[d.ResourceID]
+		if res == nil && !u.IsAdmin {
+			continue
+		}
 		v := deploymentView{Deployment: d}
-		if res := byID[d.ResourceID]; res != nil {
+		if res != nil {
 			v.ResourceName, v.ResourceUUID = res.Name, res.UUID
 		}
-		recent = append(recent, v)
+		if recent = append(recent, v); len(recent) == 15 {
+			break
+		}
 	}
 	writeJSON(w, 200, map[string]any{
 		"projects": len(projects), "servers": servers, "resources": len(resources),
@@ -297,13 +390,73 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request, u *store.User)
 	})
 }
 
+// ownedProjects are the projects u may see.
+func (s *Server) ownedProjects(u *store.User) ([]store.Project, error) {
+	all, err := s.Store.Projects()
+	if err != nil || u.IsAdmin {
+		return all, err
+	}
+	out := []store.Project{}
+	for _, p := range all {
+		if owns(u, p.OwnerID) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// ownedResources are the resources u may see.
+func (s *Server) ownedResources(u *store.User) ([]store.Resource, error) {
+	all, err := s.Store.AllResources()
+	if err != nil || u.IsAdmin {
+		return all, err
+	}
+	owners := map[int64]int64{} // environment → owner
+	out := []store.Resource{}
+	for _, res := range all {
+		owner, seen := owners[res.EnvironmentID]
+		if !seen {
+			if owner, err = s.Store.EnvironmentOwner(res.EnvironmentID); err != nil && err != store.ErrNotFound {
+				return nil, err
+			}
+			owners[res.EnvironmentID] = owner
+		}
+		if owns(u, owner) {
+			out = append(out, res)
+		}
+	}
+	return out, nil
+}
+
+// serversFor is what u is shown of the servers: everything for an administrator, the machine
+// GET.host runs on, by name, for a member.
+func (s *Server) serversFor(u *store.User) (any, error) {
+	all, err := s.Store.Servers()
+	if err != nil || u.IsAdmin {
+		return all, err
+	}
+	out := []memberServer{}
+	for _, sv := range all {
+		if mayDeployTo(u, &sv) {
+			out = append(out, memberServer{UUID: sv.UUID, Name: sv.Name, IsLocal: sv.IsLocal, Status: sv.Status})
+		}
+	}
+	return out, nil
+}
+
 // ---------------- keys ----------------
 
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request, u *store.User) {
-	k, err := s.Store.Keys()
+	all, err := s.Store.Keys()
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	k := []store.Key{}
+	for _, key := range all {
+		if owns(u, key.OwnerID) {
+			k = append(k, key)
+		}
 	}
 	writeJSON(w, 200, k)
 }
@@ -354,7 +507,7 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request, u *store.User
 		}
 	}
 	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " gethost"
-	k, err := s.Store.CreateKey(name, priv, pub)
+	k, err := s.Store.CreateKey(u.ID, name, priv, pub)
 	if err != nil {
 		fail(w, err)
 		return
@@ -391,9 +544,8 @@ func (s *Server) keyUsers(id int64) ([]string, error) {
 }
 
 func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request, u *store.User) {
-	k, err := s.Store.KeyByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	k := s.keyFromPath(w, r, u)
+	if k == nil {
 		return
 	}
 	users, err := s.keyUsers(k.ID)
@@ -416,7 +568,7 @@ func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request, u *store.User
 // ---------------- servers ----------------
 
 func (s *Server) listServers(w http.ResponseWriter, r *http.Request, u *store.User) {
-	sv, err := s.Store.Servers()
+	sv, err := s.serversFor(u)
 	if err != nil {
 		fail(w, err)
 		return
@@ -722,12 +874,12 @@ func (s *Server) serverCleanup(w http.ResponseWriter, r *http.Request, u *store.
 // ---------------- projects & environments ----------------
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request, u *store.User) {
-	projects, err := s.Store.Projects()
+	projects, err := s.ownedProjects(u)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	resources, err := s.Store.AllResources()
+	resources, err := s.ownedResources(u)
 	if err != nil {
 		fail(w, err)
 		return
@@ -738,7 +890,19 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request, u *store.U
 	}
 	type projectView struct {
 		store.Project
-		ResourceCount int `json:"resource_count"`
+		ResourceCount int    `json:"resource_count"`
+		OwnerEmail    string `json:"owner_email,omitempty"` // for administrators: whose it is
+	}
+	emails := map[int64]string{}
+	if u.IsAdmin {
+		users, err := s.Store.Users()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		for _, x := range users {
+			emails[x.ID] = x.Email
+		}
 	}
 	out := []projectView{}
 	for _, p := range projects {
@@ -746,7 +910,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request, u *store.U
 		for _, e := range p.Environments {
 			n += perEnv[e.ID]
 		}
-		out = append(out, projectView{p, n})
+		out = append(out, projectView{p, n, emails[p.OwnerID]})
 	}
 	writeJSON(w, 200, out)
 }
@@ -775,7 +939,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 		fail(w, err)
 		return
 	}
-	p, err := s.Store.CreateProject(b.Name, b.Description)
+	p, err := s.Store.CreateProject(u.ID, b.Name, b.Description)
 	if err != nil {
 		fail(w, err)
 		return
@@ -785,18 +949,16 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 }
 
 func (s *Server) getProject(w http.ResponseWriter, r *http.Request, u *store.User) {
-	p, err := s.Store.ProjectByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	p := s.projectFromPath(w, r, u)
+	if p == nil {
 		return
 	}
 	writeJSON(w, 200, p)
 }
 
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, u *store.User) {
-	p, err := s.Store.ProjectByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	p := s.projectFromPath(w, r, u)
+	if p == nil {
 		return
 	}
 	var b projectBody
@@ -818,9 +980,8 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, u *store.
 }
 
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.User) {
-	p, err := s.Store.ProjectByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	p := s.projectFromPath(w, r, u)
+	if p == nil {
 		return
 	}
 	if err := s.Store.DeleteProject(p.ID); err != nil {
@@ -834,9 +995,8 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.
 var reEnvName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 func (s *Server) createEnvironment(w http.ResponseWriter, r *http.Request, u *store.User) {
-	p, err := s.Store.ProjectByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	p := s.projectFromPath(w, r, u)
+	if p == nil {
 		return
 	}
 	var b struct {
@@ -861,9 +1021,8 @@ func (s *Server) createEnvironment(w http.ResponseWriter, r *http.Request, u *st
 }
 
 func (s *Server) getEnvironment(w http.ResponseWriter, r *http.Request, u *store.User) {
-	e, err := s.Store.EnvironmentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	e := s.environmentFromPath(w, r, u)
+	if e == nil {
 		return
 	}
 	p, err := s.Store.ProjectByID(e.ProjectID)
@@ -885,9 +1044,8 @@ func (s *Server) getEnvironment(w http.ResponseWriter, r *http.Request, u *store
 }
 
 func (s *Server) deleteEnvironment(w http.ResponseWriter, r *http.Request, u *store.User) {
-	e, err := s.Store.EnvironmentByUUID(r.PathValue("uuid"))
-	if err != nil {
-		fail(w, err)
+	e := s.environmentFromPath(w, r, u)
+	if e == nil {
 		return
 	}
 	if err := s.Store.DeleteEnvironment(e.ID); err != nil {

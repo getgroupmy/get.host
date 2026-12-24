@@ -59,7 +59,7 @@ func newWorld(t *testing.T) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := st.CreateProject("demo", "")
+	p, err := st.CreateProject(0, "demo", "")
 	if err != nil {
 		t.Fatal(err)
 	}

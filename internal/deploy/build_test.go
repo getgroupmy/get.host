@@ -253,7 +253,7 @@ func TestKnownHostsFileSurvivesTheWayToSSH(t *testing.T) {
 	for _, base := range []string{"/srv/gethost", "/Users/me/GET host's data"} {
 		f := newFixture(t)
 		f.ex.base = base
-		key, err := f.st.CreateKey("deploy", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----", "ssh-ed25519 AAAA")
+		key, err := f.st.CreateKey(0, "deploy", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----", "ssh-ed25519 AAAA")
 		if err != nil {
 			t.Fatal(err)
 		}

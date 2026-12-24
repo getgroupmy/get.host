@@ -51,7 +51,10 @@ Linux box.
   log.
 - **Notifications**: Slack, Discord, ntfy or any JSON webhook, for failed deploys, failed backups, stopped
   apps and unreachable servers.
-- **REST API** with bearer tokens. Multiple users, with admins.
+- **Accounts**: administrators see and manage everything; members see only their own projects, deploy keys
+  and activity, deploy only to this machine, and what they deploy stays in its containers (see
+  [Members](#members)).
+- **REST API** with bearer tokens.
 
 ## Install on a Mac mini (M4 / M4 Pro)
 
@@ -310,8 +313,9 @@ again each time it ends. The log of the deployment names the services that were 
 
 | Concept | What it is |
 |---|---|
+| Account | An administrator, or a member. A member sees and changes only the projects and deploy keys it owns, and deploys only to this machine; servers, settings, accounts and updates are for administrators. An account that still owns projects or keys cannot be deleted. |
 | Server | A Docker host: this machine (`local`) or SSH. Every resource runs on one server. |
-| Project / Environment | Folders for resources. Each project starts with `production`. |
+| Project / Environment | Folders for resources, owned by the account that created them (shown to administrators). Each project starts with `production`. |
 | Application | Git repo or image → container `gh-<uuid>-<deploy>`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Database | Container `gh-<uuid>` with volume `gh-<uuid>-data`. Other containers reach it at `gh-<uuid>:<port>`. |
 | Service | A compose project named `gh-<uuid>`, built from a template or your own compose file. |
@@ -326,6 +330,69 @@ resource; you never need to use it.
 
 Service templates can use the placeholders `${GH_URL}`, `${GH_HOST}`, `${GH_PASSWORD_<NAME>}`,
 `${GH_USER_<NAME>}` and `${GH_SECRET_<NAME>}`. The generated values are stored as the service's variables.
+
+## Members
+
+An account that is not an administrator is a member. What a member deploys is held to these rules, so
+that it stays inside its containers:
+
+| | A member's resources |
+|---|---|
+| Networks | Their own pair, `gethost-m<id>` and `gethost-ingress-m<id>`: a member's apps reach that member's databases by name, and no other account's containers or administrators' (the proxy joins each member's ingress network). |
+| The host | No ports on the server, no folders of the server (named volumes only), no `host.docker.internal`. |
+| Compose | No compose files of their own; one-click services as they come. |
+| Code and images | Repositories from GitHub, GitLab, Bitbucket or Codeberg; images from registries on the internet, not from an address, `localhost` or a local network name. |
+| Addresses | One name under the wildcard domain (`my-app.apps.example.com`), not starting with `pr-` (the previews' names). An address another account has is "already taken", without saying whose. |
+| Limits | Memory and CPUs per container at most what *Settings → Members* says (512m and 1 CPU unless changed), which is also what a container gets when nothing is asked for; at most 512 processes. |
+
+**Your network.** Docker lets every container open connections to anything the server can reach: your
+local network, a VPN such as Tailscale, the server itself, the metadata service of a cloud server. On
+Linux, keep members' containers out of all that with the firewall rules GET.host comes with — once, as
+root, after installing:
+
+```bash
+sudo scripts/member-firewall.sh install
+```
+
+It applies the rules now, after every boot and whenever Docker starts (`status` shows them, `remove` takes
+them away). Members' containers can then answer requests and reach the internet, and nothing private:
+no address in 10/8, 172.16/12, 192.168/16, 100.64/10 or 169.254/16, nor the server's own addresses.
+Administrators' containers are not affected. GET.host names the host interfaces of members' networks
+`ghm<id>` and `ghmi<id>`, which is how the rules recognise them. On macOS Docker runs inside a virtual
+machine that such rules do not reach: open sign-up on a Linux server instead.
+
+Still open: builds of members' code run with the network of the server, and one-click services have no
+memory limit.
+
+### Sign-up
+
+With *Settings → Members and sign-up → Sign-up: Open*, anyone can make an account, like on a hosting
+service: signed-out visitors see a landing page with **Get started** instead of the sign-in form. It is
+off by default, and opening it needs three settings first:
+
+- **A mail server** (*Email*): any SMTP service — Resend (`smtp.resend.com`, port 465, user `resend`, an
+  API key as the password), Postmark, Amazon SES, Mailgun. GET.host sends one email: the link that
+  confirms a new account's address. The connection is encrypted (465, or 587 with STARTTLS).
+- **A dashboard domain**: the links in the emails always point at it, never at the name a request came
+  in under, which a stranger could choose.
+- **A wildcard domain**: members' apps get their addresses under it.
+
+Then:
+
+- A new account is a member. It signs in once its address is confirmed; signing in before that sends a
+  new link. Accounts never confirmed are removed after a week.
+- **Cloudflare Turnstile** (optional, recommended): with a site key and secret key from
+  dash.cloudflare.com → Turnstile, the sign-up form asks Cloudflare whether a person is filling it in.
+- Each address may sign up five times an hour; each member may have as many apps, databases and services
+  as *Resources per member* says (5 unless changed; previews do not count).
+- In *Settings → Users*, **Suspend** signs an account out, keeps it out (API tokens included) and stops
+  its apps; **Let in again** undoes it.
+- Signing up with an address that has an account answers the same as a new one, so the form tells nobody
+  who has an account.
+
+Open sign-up runs strangers' code on your server. Do it on a Linux server with the firewall rules above,
+that has nothing else on its network — not on a machine at home or in an office (see
+[Security notes](#security-notes)).
 
 ## Domains and addresses
 
@@ -500,9 +567,12 @@ dashboard shows the released sections only.
 
 ## Security notes
 
-- Everyone with a login can deploy to every server. Host port mappings and host-path volumes give root-level
-  access to that server, so only invite people you trust. Only admins can manage users and instance
-  settings.
+- Members see and change only their own projects, deploy only to the machine GET.host runs on, and what
+  they deploy is kept inside its containers and away from other accounts' (see [Members](#members)).
+  Administrators manage servers, accounts and settings, and their own resources may use host ports,
+  host folders and compose files, which give root-level access to the server. A member's containers can
+  connect to your local network unless the firewall rules are installed (Linux only, see
+  [Members](#members)); without them, give accounts only to people you trust.
 - Passwords use bcrypt. Sessions and API tokens are stored hashed. A session is a cookie plus a key that
   only the dashboard page holds and sends in a header: a request that brings the cookie alone — from another
   site, or from an application that is served under the same host name — is refused. Signing in and the
