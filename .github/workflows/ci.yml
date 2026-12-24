@@ -71,10 +71,14 @@ jobs:
         env:
           GETHOST_EMAIL: ci@example.com
           GETHOST_PASSWORD: only-for-this-runner
-        # as root, like the service: git lets a user read only repositories of its own
-        run: >
-          sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup
-          --restart-docker 'systemctl restart docker'
+        # as root, like the service: git lets a user read only repositories of its own. GitHub's
+        # runners keep a proxy of their own on 127.0.0.2:443 (image 20261214 on), and Docker cannot
+        # publish 0.0.0.0:443 next to it: the proxy takes 8443 there.
+        run: |
+          https=""
+          if sudo ss -Hltn 'sport = :443' | grep -q .; then https="--proxy-https-port 8443"; fi
+          sudo --preserve-env=GETHOST_EMAIL,GETHOST_PASSWORD python3 scripts/smoke-test.py --setup $https \
+            --restart-docker 'systemctl restart docker'
       - name: Update (the installer keeps the port) and stop
         run: |
           sudo env "PATH=$PATH" ./scripts/install-linux.sh
