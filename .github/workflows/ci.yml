@@ -20,7 +20,7 @@ jobs:
       matrix:
         # macos-latest is Apple silicon with the tools of a Mac (bash 3.2, BSD sed, sort and readlink):
         # the tests run the shell commands GET.host generates, so this is where a GNU-only one shows.
-        os: [ubuntu-latest, macos-latest]
+        os: [[self-hosted, pc-linux], macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
