@@ -20,7 +20,9 @@ jobs:
       matrix:
         # macos-latest is Apple silicon with the tools of a Mac (bash 3.2, BSD sed, sort and readlink):
         # the tests run the shell commands GET.host generates, so this is where a GNU-only one shows.
-        os: [[self-hosted, pc-linux], macos-latest]
+        # A pull request is tested on GitHub's Linux, not on our own PC: this repository is public, and
+        # its tests run whatever the pull request contains. GitHub's runners are free for public ones.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '[["self-hosted", "pc-linux"], "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
